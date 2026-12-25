@@ -6,6 +6,13 @@
 ============================================================================ */
 
 import { escapeHtml, showToast } from "/static/js/common.js";
+import {
+  ensureCameraLabels,
+  listCameras,
+  openVideoStream,
+  pickDefaultDualPair,
+  watchCameraHotPlug,
+} from "/static/js/camera-manager.js";
 import { FilesetResolver, PoseLandmarker } from "/static/vendor/mediapipe/vision_bundle.mjs";
 
 const BONE_CONNECTIONS = [
@@ -35,6 +42,7 @@ const state = {
   lastCueSpokenMs: 0,
 
   // Vision engines
+  poseModelTier: "full",
   landmarkerSide: null,
   landmarkerFront: null,
   visionReady: false,
@@ -43,6 +51,7 @@ const state = {
 
   // Streams & WS / HTTP fallback
   clientId: `cli_${Math.random().toString(16).slice(2, 10)}`,
+  detectedCameras: [],
   streamSide: null,
   streamFront: null,
   ws: null,
@@ -59,6 +68,7 @@ const state = {
   lastFrameTs: 0,
   angleHistory: [],
   latestSideLms: null,
+  latestSideWorldLms: null,
   latestFrontLms: null,
   latestAnalysis: null,
 };
@@ -68,18 +78,24 @@ const state = {
 // ---------------------------------------------------------------------------
 async function ensureVisionLoaded(needDual = false) {
   if (state.useServerFallback) return false;
+  const tier = document.getElementById("poseModelSelect")?.value || "full";
+  if (state.poseModelTier !== tier) {
+    state.landmarkerSide?.close?.();
+    state.landmarkerFront?.close?.();
+    state.landmarkerSide = null;
+    state.landmarkerFront = null;
+    state.poseModelTier = tier;
+  }
   if (state.landmarkerSide && (!needDual || state.landmarkerFront)) return true;
 
-  setEnginePill("LOADING POSE AI...", false);
+  const modelUrl = tier === "lite" ? "/models/pose_landmarker_lite.task" : "/models/pose_landmarker_full.task";
+  setEnginePill(`LOADING ${tier.toUpperCase()} POSE AI...`, false);
   try {
     const fileset = await FilesetResolver.forVisionTasks("/static/vendor/mediapipe/wasm");
 
     async function createInstance(delegate) {
       return await PoseLandmarker.createFromOptions(fileset, {
-        baseOptions: {
-          modelAssetPath: "/models/pose_landmarker_lite.task",
-          delegate,
-        },
+        baseOptions: { modelAssetPath: modelUrl, delegate },
         runningMode: "VIDEO",
         numPoses: 1,
         minPoseDetectionConfidence: 0.45,
@@ -161,43 +177,69 @@ function connectWS() {
 }
 
 // ---------------------------------------------------------------------------
-// 3. Camera Acquisition (Zero OverconstrainedError, Always Visible <video>)
+// 3. Plug-and-Play Dual Camera (Laptop Built-in + External USB Webcam)
 // ---------------------------------------------------------------------------
-async function openCameraStream(deviceId) {
-  const attempts = [];
-  if (deviceId) {
-    attempts.push({ video: { deviceId: { ideal: deviceId }, width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
-  }
-  attempts.push({ video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false });
-  attempts.push({ video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false });
-  attempts.push({ video: true, audio: false });
+async function syncCameraHardware(notifyHotPlug = false) {
+  const cams = await listCameras();
+  const prevCount = state.detectedCameras.length;
+  state.detectedCameras = cams;
 
-  let lastErr = null;
-  for (const constraints of attempts) {
-    try {
-      return await navigator.mediaDevices.getUserMedia(constraints);
-    } catch (e) {
-      lastErr = e;
-    }
-  }
-  throw lastErr || new Error("No camera device accessible.");
-}
+  const c1 = document.getElementById("selectCam1");
+  const c2 = document.getElementById("selectCam2");
+  const prev1 = c1?.value || "";
+  const prev2 = c2?.value || "";
 
-async function populateCameras() {
-  if (!navigator.mediaDevices?.enumerateDevices) return;
-  try {
-    const devs = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === "videoinput");
-    const c1 = document.getElementById("selectCam1");
-    const c2 = document.getElementById("selectCam2");
-    if (!c1 || !c2) return;
-    const html = devs.length
-      ? devs.map((d, i) => `<option value="${d.deviceId}">${escapeHtml(d.label || `Laptop Camera ${i + 1}`)}</option>`).join("")
+  if (c1 && c2) {
+    const html = cams.length
+      ? cams
+          .map((d, i) => {
+            const tag = d.role === "usb" ? " [USB]" : d.role === "laptop" ? " [Laptop]" : "";
+            return `<option value="${d.deviceId}">${escapeHtml(d.label || `Camera ${i + 1}`)}${tag}</option>`;
+          })
+          .join("")
       : `<option value="">Default Laptop Camera</option>`;
     c1.innerHTML = html;
     c2.innerHTML = html;
-    if (devs.length > 1) c2.selectedIndex = 1;
-  } catch {
-    /* ignore until permission granted */
+
+    const defaults = pickDefaultDualPair(cams);
+    const validIds = new Set(cams.map((c) => c.deviceId));
+    c1.value = validIds.has(prev1) && prev1 ? prev1 : defaults.sideId;
+    c2.value = validIds.has(prev2) && prev2 && prev2 !== c1.value ? prev2 : defaults.frontId;
+  }
+
+  const pill = document.getElementById("usbCamStatusPill");
+  const btnDual = document.getElementById("btnActivateDualCam");
+  const btnSwap = document.getElementById("btnSwapCams");
+
+  if (cams.length >= 2) {
+    if (pill) {
+      pill.className = "hud-pill live";
+      pill.innerHTML = `<span class="dot"></span> ${cams.length} CAMS READY (LAPTOP + USB)`;
+    }
+    btnDual?.classList.remove("hidden");
+    btnSwap?.classList.toggle("hidden", state.sourceMode !== "dual_cam");
+    if (notifyHotPlug && cams.length > prevCount) {
+      showToast("USB webcam detected! Click 'Start Dual Cam (Laptop + USB)' to track Front + Side views together.");
+    }
+  } else if (cams.length === 1) {
+    if (pill) {
+      pill.className = "hud-pill";
+      pill.innerHTML = `<span class="dot"></span> 1 CAM (INSERT USB FOR DUAL)`;
+    }
+    btnDual?.classList.add("hidden");
+    btnSwap?.classList.add("hidden");
+    if (notifyHotPlug && prevCount >= 2) {
+      showToast("External USB webcam disconnected — switched to single laptop camera.");
+      if (state.sourceMode === "dual_cam") {
+        stopSession();
+        state.sourceMode = "laptop_cam";
+        document.getElementById("sourceMode").value = "laptop_cam";
+        updateSourceUI();
+      }
+    }
+  } else if (pill) {
+    pill.className = "hud-pill warn";
+    pill.innerHTML = `<span class="dot"></span> NO CAMERA FOUND`;
   }
 }
 
@@ -215,24 +257,44 @@ async function startSession() {
   if (mode === "laptop_cam" || mode === "dual_cam") {
     try {
       if (!navigator.mediaDevices?.getUserMedia) {
-        throw new Error("Your browser blocked camera access. Open via http://127.0.0.1:8000 or http://localhost:8000.");
+        throw new Error("Your browser blocked camera access. Open via https:// or http://localhost:8000.");
       }
-      const cam1Id = document.getElementById("selectCam1").value;
-      state.streamSide = await openCameraStream(cam1Id);
-      sideVideo.srcObject = state.streamSide;
-      await waitForVideoReady(sideVideo);
+
+      // CRITICAL: Resolve real deviceIds + hardware labels BEFORE opening dual cameras so Cam 2 NEVER duplicates Cam 1!
+      const cams = await ensureCameraLabels();
+      await syncCameraHardware(false);
 
       if (mode === "dual_cam") {
-        const cam2Id = document.getElementById("selectCam2").value;
-        state.streamFront = await openCameraStream(cam2Id);
+        if (cams.length < 2) {
+          throw new Error("Only 1 camera detected. Plug in your external USB webcam and wait 1 second — FitForm detects it automatically.");
+        }
+        let sideId = document.getElementById("selectCam1").value;
+        let frontId = document.getElementById("selectCam2").value;
+        if (!sideId || !frontId || sideId === frontId) {
+          const pair = pickDefaultDualPair(cams);
+          sideId = pair.sideId;
+          frontId = pair.frontId;
+          document.getElementById("selectCam1").value = sideId;
+          document.getElementById("selectCam2").value = frontId;
+        }
+        // Open at 640x480@30fps in dual-cam mode to avoid Windows USB bus bandwidth limits & match Stereo 3D calibration
+        state.streamSide = await openVideoStream(sideId, { dualMode: true, strictDeviceId: true });
+        sideVideo.srcObject = state.streamSide;
+        await waitForVideoReady(sideVideo);
+
+        state.streamFront = await openVideoStream(frontId, { dualMode: true, strictDeviceId: true });
         frontVideo.srcObject = state.streamFront;
         await waitForVideoReady(frontVideo);
+      } else {
+        const cam1Id = document.getElementById("selectCam1").value;
+        state.streamSide = await openVideoStream(cam1Id, { dualMode: false, strictDeviceId: false });
+        sideVideo.srcObject = state.streamSide;
+        await waitForVideoReady(sideVideo);
       }
 
-      await populateCameras();
       await ensureVisionLoaded(mode === "dual_cam");
     } catch (err) {
-      errBox.textContent = `Camera error: ${err.message}. Allow camera access in Chrome/Edge address bar or switch to Demo Simulator.`;
+      errBox.textContent = `Camera error: ${err.message}`;
       errBox.classList.remove("hidden");
       stopSession();
       return;
@@ -253,7 +315,6 @@ async function startSession() {
     state.simStartMs = performance.now();
   }
 
-  // Reveal live video viewport!
   document.getElementById("camStartCover").classList.add("hidden");
   state.running = true;
   state.wsInFlight = false;
@@ -264,13 +325,14 @@ async function startSession() {
   const btn = document.getElementById("btnToggleCam");
   btn.textContent = "Stop Camera";
   btn.className = "btn btn-danger btn-sm";
+  document.getElementById("btnSwapCams")?.classList.toggle("hidden", mode !== "dual_cam");
 
   const engineLabel =
     mode === "simulator"
       ? "DEMO SIMULATOR"
       : state.useServerFallback
       ? "LIVE · PYTHON VISION"
-      : `LIVE · ${state.visionDelegate} POSE AI`;
+      : `LIVE · ${state.poseModelTier.toUpperCase()} ${state.visionDelegate} + ML`;
   setEnginePill(engineLabel, true);
 
   state.rafId = requestAnimationFrame(renderLoop);
@@ -401,6 +463,11 @@ function renderLoop() {
       state.latestSideLms = resSide.landmarks?.[0]
         ? normalizeMediapipeLms(resSide.landmarks[0], sideVideo.videoWidth, sideVideo.videoHeight)
         : null;
+      state.latestSideWorldLms = resSide.worldLandmarks?.[0]
+        ? resSide.worldLandmarks[0].map((lm, index) => ({
+            index, name: `lm_${index}`, x: lm.x, y: lm.y, z: lm.z || 0, visibility: lm.visibility ?? 0.9, px: 0, py: 0,
+          }))
+        : null;
     }
 
     if (state.sourceMode === "dual_cam" && state.landmarkerFront && frontVideo.readyState >= 2 && frontVideo.videoWidth > 0) {
@@ -417,11 +484,12 @@ function renderLoop() {
     // Draw crystal-clear glowing 60 FPS skeleton + joint angle arc directly on live video!
     drawVideoOverlay(sideCanvas, sideVideo, state.latestSideLms, state.mirrored, true);
 
-    // Stream lightweight JSON landmarks to Python Block 108 backend (WS or HTTP fallback)
+    // Stream lightweight 2D + 3D World landmarks to Python Block 108 backend (WS or HTTP fallback)
     if (!state.wsInFlight && now - state.lastWsSentMs >= 45) {
       state.lastWsSentMs = now;
       dispatchLandmarks({
         side_landmarks: state.latestSideLms,
+        side_world_landmarks: state.latestSideWorldLms,
         front_landmarks: state.sourceMode === "dual_cam" ? state.latestFrontLms : null,
         side_width: sideVideo.videoWidth,
         side_height: sideVideo.videoHeight,
@@ -687,8 +755,11 @@ function applyBackendAnalysis(res) {
 
   document.getElementById("valPrimaryAngle").textContent =
     res.primary_angle_deg != null ? `${Math.round(res.primary_angle_deg)}°` : "--°";
-  document.getElementById("valConfidence").textContent = `${Math.round((res.avg_visibility || 0) * 100)}%`;
-  document.getElementById("formTag").textContent = res.form_status.toUpperCase();
+  document.getElementById("valConfidence").textContent =
+    res.form_score != null ? `${res.form_score}%` : `${Math.round((res.avg_visibility || 0) * 100)}%`;
+  const mlTag = res.ml_confidence != null ? ` · ML ${Math.round(res.ml_confidence * 100)}%` : "";
+  const srcTag = res.angle_source === "3d_world" ? " · 3D" : "";
+  document.getElementById("formTag").textContent = `${res.form_status.toUpperCase()}${mlTag}${srcTag}`;
 
   // Coaching cues
   const list = document.getElementById("coachingList");
@@ -874,7 +945,8 @@ function updateSourceUI() {
 }
 
 document.addEventListener("DOMContentLoaded", () => {
-  populateCameras();
+  syncCameraHardware(false);
+  watchCameraHotPlug(() => syncCameraHardware(true));
   updateExerciseUI();
   updateSourceUI();
 
@@ -891,10 +963,31 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   document.getElementById("btnActivateCam")?.addEventListener("click", () => {
-    state.sourceMode = document.getElementById("sourceMode").value === "simulator" ? "laptop_cam" : document.getElementById("sourceMode").value;
-    document.getElementById("sourceMode").value = state.sourceMode;
+    state.sourceMode = "laptop_cam";
+    document.getElementById("sourceMode").value = "laptop_cam";
     updateSourceUI();
     startSession();
+  });
+
+  document.getElementById("btnActivateDualCam")?.addEventListener("click", () => {
+    state.sourceMode = "dual_cam";
+    document.getElementById("sourceMode").value = "dual_cam";
+    updateSourceUI();
+    startSession();
+  });
+
+  document.getElementById("btnSwapCams")?.addEventListener("click", async () => {
+    const c1 = document.getElementById("selectCam1");
+    const c2 = document.getElementById("selectCam2");
+    if (!c1 || !c2) return;
+    const tmp = c1.value;
+    c1.value = c2.value;
+    c2.value = tmp;
+    showToast("Swapped Front [100] and Side [101] cameras.");
+    if (state.running && state.sourceMode === "dual_cam") {
+      stopSession();
+      await startSession();
+    }
   });
 
   document.getElementById("btnLaunchSimQuick")?.addEventListener("click", () => {

@@ -52,17 +52,19 @@
 
             <div class="cam-hud-top">
               <span id="liveEnginePill" class="hud-pill"><span class="dot"></span> CAMERA IDLE</span>
+              <span id="usbCamStatusPill" class="hud-pill"><span class="dot"></span> DETECTING CAMERAS...</span>
               <span id="liveFpsPill" class="hud-pill">0 FPS</span>
             </div>
 
             <!-- Bold Initial Start Cover -->
             <div id="camStartCover" class="cam-start-cover">
-              <h2>Activate Laptop Camera</h2>
-              <p>
-                Detects all 33 body joints locally at 60 FPS with zero video lag, overlays live knee/elbow/hip angles, and tracks your form automatically.
+              <h2>Activate Live Camera AI</h2>
+              <p id="camCoverDesc">
+                Tracks all 33 body joints locally in WebGL with 3D world landmarks + neural form classifiers trained on 95,000+ real exercise frames. Plug in a USB webcam anytime for instant Front + Side dual-camera mode.
               </p>
               <div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;">
                 <button id="btnActivateCam" class="btn btn-volt btn-lg">Enable Laptop Camera</button>
+                <button id="btnActivateDualCam" class="btn btn-white btn-lg hidden">Start Dual Cam (Laptop + USB)</button>
                 <button id="btnLaunchSimQuick" class="btn btn-ghost btn-lg">Try Demo Simulator</button>
               </div>
               <div id="camErrorBox" class="alert-err hidden" style="max-width:460px;"></div>
@@ -83,6 +85,7 @@
         <div class="cam-toolbar">
           <div class="toolbar-group">
             <button id="btnToggleCam" class="btn btn-volt btn-sm">Start Camera</button>
+            <button id="btnSwapCams" class="btn btn-ghost btn-sm hidden">Swap Front &harr; Side</button>
             <button id="btnMirror" class="btn btn-ghost btn-sm">Mirror: ON</button>
             <button id="btnVoice" class="btn btn-ghost btn-sm">Voice Coach: OFF</button>
             <button id="btnReset" class="btn btn-ghost btn-sm">Reset</button>
@@ -106,13 +109,18 @@
             </select>
           </div>
 
-          <div id="camSelectWrap" style="display:flex;align-items:center;gap:8px;">
-            <span class="mono-tag">Cam 1:</span>
+          <div id="camSelectWrap" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="mono-tag">Side Cam [101]:</span>
             <select id="selectCam1" style="padding:7px 12px;font-size:0.84rem;max-width:210px;"></select>
             <span id="cam2Wrap" class="hidden" style="display:inline-flex;align-items:center;gap:8px;">
-              <span class="mono-tag">Front Cam:</span>
+              <span class="mono-tag">Front Cam [100]:</span>
               <select id="selectCam2" style="padding:7px 12px;font-size:0.84rem;max-width:210px;"></select>
             </span>
+            <span class="mono-tag">Pose Model:</span>
+            <select id="poseModelSelect" style="padding:7px 12px;font-size:0.84rem;">
+              <option value="full" selected>Full (Max Accuracy)</option>
+              <option value="lite">Lite (Fastest 60 FPS)</option>
+            </select>
           </div>
 
           <div id="videoFileWrap" class="hidden">
@@ -171,14 +179,14 @@
           </div>
         </div>
 
-        <!-- Primary & Alignment Angle Tiles -->
+        <!-- Primary Angle & ML Form Score Tiles -->
         <div class="angle-strip">
           <div class="stat-tile">
             <div class="lbl" id="primaryAngleLabel">Knee Angle</div>
             <div class="val" id="valPrimaryAngle">--&deg;</div>
           </div>
           <div class="stat-tile">
-            <div class="lbl">Tracking Confidence</div>
+            <div class="lbl" id="mlScoreLabel">Form Score &middot; ML</div>
             <div class="val" id="valConfidence">--%</div>
           </div>
         </div>

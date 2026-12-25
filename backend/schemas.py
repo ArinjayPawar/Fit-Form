@@ -138,6 +138,11 @@ class ExerciseFrameResult(BaseModel):
     best_hold_sec: float = 0.0
     plank_aligned: bool = False
     form_status: Literal["optimal", "caution", "warning", "idle"]
+    form_score: int = 100
+    ml_stage: Optional[str] = None
+    ml_form_class: Optional[str] = None
+    ml_confidence: Optional[float] = None
+    angle_source: Literal["2d", "3d_world", "stereo_3d"] = "2d"
     feedback: List[str] = Field(default_factory=list)
     front_coronal_feedback: List[str] = Field(default_factory=list)
     pose_detected_side: bool = False

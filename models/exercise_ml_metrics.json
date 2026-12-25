@@ -1,0 +1,82 @@
+{
+  "squat_stage": {
+    "task": "squat_stage",
+    "train_samples": 8320,
+    "test_samples": 853,
+    "feature_dim": 28,
+    "classes": [
+      "down",
+      "up"
+    ],
+    "test_accuracy": 99.18,
+    "test_macro_f1": 99.18,
+    "epochs": 29
+  },
+  "plank_form": {
+    "task": "plank_form",
+    "train_samples": 57040,
+    "test_samples": 710,
+    "feature_dim": 47,
+    "classes": [
+      "C",
+      "H",
+      "L"
+    ],
+    "test_accuracy": 99.01,
+    "test_macro_f1": 99.01,
+    "epochs": 29
+  },
+  "bicep_form": {
+    "task": "bicep_form",
+    "train_samples": 30744,
+    "test_samples": 604,
+    "feature_dim": 27,
+    "classes": [
+      "C",
+      "L"
+    ],
+    "test_accuracy": 100.0,
+    "test_macro_f1": 100.0,
+    "epochs": 31
+  },
+  "lunge_stage": {
+    "task": "lunge_stage",
+    "train_samples": 48488,
+    "test_samples": 1205,
+    "feature_dim": 40,
+    "classes": [
+      "D",
+      "I",
+      "M"
+    ],
+    "test_accuracy": 97.68,
+    "test_macro_f1": 97.62,
+    "epochs": 27
+  },
+  "lunge_err": {
+    "task": "lunge_err",
+    "train_samples": 35814,
+    "test_samples": 1107,
+    "feature_dim": 40,
+    "classes": [
+      "C",
+      "L"
+    ],
+    "test_accuracy": 99.91,
+    "test_macro_f1": 99.91,
+    "epochs": 40
+  },
+  "pushup_stage": {
+    "task": "pushup_stage",
+    "train_samples": 1896,
+    "test_samples": 80,
+    "feature_dim": 37,
+    "classes": [
+      "down",
+      "up"
+    ],
+    "test_accuracy": 100.0,
+    "test_macro_f1": 100.0,
+    "epochs": 17
+  }
+}

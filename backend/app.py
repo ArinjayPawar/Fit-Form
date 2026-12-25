@@ -26,6 +26,7 @@ mimetypes.add_type("application/wasm", ".wasm")
 
 from backend.modules.anthropometry import compute_dual_view_anthropometry
 from backend.modules.exercise import ExerciseAnalyzer, ExerciseType
+from backend.modules.exercise_ml import exercise_ml
 from backend.modules.ifis import evaluate_ifis
 from backend.modules.indices import DISCLAIMER_TEXT, calculate_anthropometric_indices
 from backend.modules.stereo import StereoReconstructor, make_sample_orthogonal_calibration
@@ -296,9 +297,20 @@ async def health() -> Dict[str, Any]:
         "status": "ok",
         "system": "FitForm",
         "model_loaded": vision_engine.model_available,
+        "ml_models_loaded": exercise_ml.ready,
+        "ml_tasks": list(exercise_ml.models.keys()),
         "stereo_active": stereo_engine.valid,
         "has_anthropometry_report": store.latest_anthropometry is not None,
         "exercise_sessions_count": len(store.exercise_sessions),
+    }
+
+
+@app.get("/api/ml/metrics")
+async def get_ml_metrics() -> Dict[str, Any]:
+    return {
+        "ready": exercise_ml.ready,
+        "tasks": list(exercise_ml.models.keys()),
+        "benchmarks": exercise_ml.metrics,
     }
 
 
@@ -655,6 +667,7 @@ class ExerciseStepPayload(BaseModel):
     exercise: ExerciseType = "squat"
     reset: bool = False
     side_landmarks: Optional[List[Dict[str, Any]]] = None
+    side_world_landmarks: Optional[List[Dict[str, Any]]] = None
     front_landmarks: Optional[List[Dict[str, Any]]] = None
     side_width: int = 640
     side_height: int = 480
@@ -668,6 +681,7 @@ async def exercise_http_step(payload: ExerciseStepPayload) -> Dict[str, Any]:
     """HTTP fallback step endpoint for proxies or environments where WebSockets drop."""
     analyzer = store.get_http_analyzer(payload.client_id, payload.exercise, reset=payload.reset)
     side_lms = _parse_landmark_dicts(payload.side_landmarks, payload.side_width, payload.side_height)
+    side_world = _parse_landmark_dicts(payload.side_world_landmarks, 1, 1)
     front_lms = _parse_landmark_dicts(payload.front_landmarks, payload.front_width, payload.front_height)
 
     stereo_3d = None
@@ -685,6 +699,7 @@ async def exercise_http_step(payload: ExerciseStepPayload) -> Dict[str, Any]:
         front_landmarks=front_lms,
         timestamp=payload.timestamp if payload.timestamp is not None else time.monotonic(),
         stereo_3d=stereo_3d,
+        side_world_landmarks=side_world,
     )
     return res.model_dump()
 
@@ -783,6 +798,7 @@ async def websocket_exercise(ws: WebSocket) -> None:
                 sw = int(msg.get("side_width", 640))
                 sh = int(msg.get("side_height", 480))
                 side_lms = _parse_landmark_dicts(msg.get("side_landmarks"), sw, sh)
+                side_world = _parse_landmark_dicts(msg.get("side_world_landmarks"), 1, 1)
                 front_lms = _parse_landmark_dicts(msg.get("front_landmarks"), fw, fh)
                 ts = msg.get("timestamp")
                 stereo_3d = None
@@ -802,6 +818,7 @@ async def websocket_exercise(ws: WebSocket) -> None:
                     front_landmarks=front_lms,
                     timestamp=float(ts) if ts is not None else time.monotonic(),
                     stereo_3d=stereo_3d,
+                    side_world_landmarks=side_world,
                 )
                 await ws.send_json({"type": "analysis", "data": result.model_dump()})
 

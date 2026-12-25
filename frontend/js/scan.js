@@ -1,6 +1,13 @@
 /* FitForm Dual-View Body Scan & IFIS Page (Serverless-Native MediaPipe WebGL + Python Blocks 105-107) */
 
 import { escapeHtml, showToast } from "/static/js/common.js";
+import {
+  ensureCameraLabels,
+  listCameras,
+  openVideoStream,
+  pickDefaultDualPair,
+  watchCameraHotPlug,
+} from "/static/js/camera-manager.js";
 import { FilesetResolver, PoseLandmarker } from "/static/vendor/mediapipe/vision_bundle.mjs";
 
 let segLandmarker = null;
@@ -428,9 +435,64 @@ function drawEllipses(meas) {
   });
 }
 
+async function refreshScanDualButton(notify = false) {
+  const cams = await listCameras();
+  const btnSync = document.getElementById("btnScanDualSync");
+  if (!btnSync) return;
+  if (cams.length >= 2) {
+    btnSync.classList.remove("hidden");
+    if (notify) showToast("USB webcam detected — Dual-Cam Live Sync is ready for Front + Side Body Scan!");
+  } else {
+    btnSync.classList.add("hidden");
+    document.getElementById("btnScanDualSnap")?.classList.add("hidden");
+  }
+}
+
+async function startDualScanCameras() {
+  try {
+    const cams = await ensureCameraLabels();
+    if (cams.length < 2) {
+      showToast("Connect an external USB webcam alongside your laptop camera for Dual-Cam Sync.");
+      return;
+    }
+    const { frontId, sideId } = pickDefaultDualPair(cams);
+    stopCam("front");
+    stopCam("side");
+
+    const fStream = await openVideoStream(frontId, { dualMode: true, strictDeviceId: true });
+    const sStream = await openVideoStream(sideId, { dualMode: true, strictDeviceId: true });
+    state.frontStream = fStream;
+    state.sideStream = sStream;
+
+    for (const [view, stream] of [["Front", fStream], ["Side", sStream]]) {
+      const vid = document.getElementById(`vid${view}`);
+      vid.srcObject = stream;
+      vid.classList.remove("hidden");
+      document.getElementById(`prev${view}`).classList.add("hidden");
+      document.getElementById(`ph${view}`).classList.add("hidden");
+      document.getElementById(`btnSnap${view}`).classList.remove("hidden");
+      document.getElementById(`btnCam${view}`).textContent = "Close";
+      await vid.play();
+    }
+    document.getElementById("btnScanDualSnap")?.classList.remove("hidden");
+    showToast("Both Laptop Front & USB Side cameras live! Click 'Snap Both Views (3s)'.");
+  } catch (err) {
+    showToast(`Dual-Cam sync failed: ${err.message}`);
+  }
+}
+
 document.addEventListener("DOMContentLoaded", () => {
   setupCaptureBay("front");
   setupCaptureBay("side");
+  refreshScanDualButton(false);
+  watchCameraHotPlug(() => refreshScanDualButton(true));
+
+  document.getElementById("btnScanDualSync")?.addEventListener("click", startDualScanCameras);
+  document.getElementById("btnScanDualSnap")?.addEventListener("click", () => {
+    document.getElementById("btnSnapFront")?.click();
+    document.getElementById("btnSnapSide")?.click();
+  });
+
   document.getElementById("scanForm")?.addEventListener("submit", runRealScan);
   document.querySelectorAll("[data-preset]").forEach((b) => b.addEventListener("click", () => runPreset(b.dataset.preset)));
 
