@@ -47,6 +47,56 @@ def test_anthropometry_demo_athletic_and_high_uncertainty():
     assert d2["ifis"]["low_confidence_flag"] is True
 
 
+def test_anthropometry_analyze_extracted_rescaled_landmarks_and_blank_mask():
+    """Verify /api/anthropometry/analyze-extracted normalizes px/py from (x, y) and repairs blank masks."""
+    import io
+    import json
+    import numpy as np
+    from PIL import Image
+    from backend.app import _generate_synthetic_demo_subject
+
+    f_img, s_img, f_lms, s_lms, _, _ = _generate_synthetic_demo_subject(height_cm=176.0, weight_kg=73.5)
+
+    def _to_png_bytes(arr: np.ndarray, mode: str) -> bytes:
+        buf = io.BytesIO()
+        Image.fromarray(arr, mode=mode).save(buf, format="PNG")
+        return buf.getvalue()
+
+    # Deliberately pass stale 3000px-scaled px/py alongside valid normalized (x, y)
+    # to confirm backend rescales px/py cleanly to actual uploaded image dimensions!
+    f_json = json.dumps([
+        {"index": lm.index, "x": lm.x, "y": lm.y, "z": lm.z, "visibility": lm.visibility, "px": lm.x * 3000, "py": lm.y * 4000}
+        for lm in f_lms
+    ])
+    s_json = json.dumps([
+        {"index": lm.index, "x": lm.x, "y": lm.y, "z": lm.z, "visibility": lm.visibility, "px": lm.x * 3000, "py": lm.y * 4000}
+        for lm in s_lms
+    ])
+    blank_mask = _to_png_bytes(np.zeros((256, 256), dtype=np.uint8), "L")
+
+    r = client.post(
+        "/api/anthropometry/analyze-extracted",
+        data={
+            "height_cm": "176.0",
+            "weight_kg": "73.5",
+            "sex": "male",
+            "front_landmarks_json": f_json,
+            "side_landmarks_json": s_json,
+        },
+        files={
+            "front_image": ("front.png", _to_png_bytes(f_img, "RGB"), "image/png"),
+            "side_image": ("side.png", _to_png_bytes(s_img, "RGB"), "image/png"),
+            "front_mask": ("fmask.png", blank_mask, "image/png"),
+            "side_mask": ("smask.png", blank_mask, "image/png"),
+        },
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert set(body["measurements"].keys()) == {"shoulder", "waist", "hip"}
+    assert body["measurements"]["waist"]["circumference_cm"] > 60.0
+    assert body["annotated_front_b64"].startswith("data:image/png;base64,")
+
+
 def test_stereo_endpoints_and_demo_triangulate():
     r = client.post("/api/stereo/load-sample")
     assert r.status_code == 200

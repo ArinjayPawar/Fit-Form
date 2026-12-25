@@ -2,6 +2,7 @@
 .git
 .pytest_cache
 tests
+docs
 __pycache__
 *.pyc
 requirements-dev.txt

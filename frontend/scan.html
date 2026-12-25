@@ -65,6 +65,14 @@
             <option value="female">Female</option>
           </select>
         </div>
+        <div class="field-group">
+          <label for="inTimer">Webcam Countdown Timer</label>
+          <select id="inTimer">
+            <option value="3">3 Seconds (Quick)</option>
+            <option value="5" selected>5 Seconds (Step Back)</option>
+            <option value="8">8 Seconds (Full-Body Room)</option>
+          </select>
+        </div>
 
         <button id="btnRunScan" type="submit" class="btn btn-volt full-w" style="margin-top:10px;">
           Analyze Body Scan &rarr;
@@ -78,19 +86,26 @@
           <h2>02 &middot; Front View</h2>
           <div style="display:flex;gap:8px;">
             <button type="button" id="btnCamFront" class="btn btn-ghost btn-sm">Use Webcam</button>
-            <button type="button" id="btnSnapFront" class="btn btn-volt btn-sm hidden">Snap (3s)</button>
+            <button type="button" id="btnSnapFront" class="btn btn-volt btn-sm hidden">Snap (5s)</button>
           </div>
         </div>
         <div class="scan-drop" id="dropFront">
           <input type="file" id="fileFront" accept="image/*" hidden />
           <video id="vidFront" class="hidden" autoplay playsinline muted></video>
           <img id="prevFront" class="hidden" alt="Front view preview" />
+          <canvas id="ovFront" class="scan-overlay-canvas hidden"></canvas>
+          <div id="guideFront" class="scan-guide hidden">
+            <span class="guide-label top">HEAD LINE</span>
+            <div class="guide-box"></div>
+            <span class="guide-label bottom">HEELS LINE</span>
+          </div>
           <div id="phFront" class="scan-placeholder">
             <strong>Drop Front Full-Body Photo</strong>
             <span>Stand tall, head to heels visible, arms slightly away from waist.</span>
           </div>
-          <div id="cdFront" class="countdown-overlay hidden">3</div>
+          <div id="cdFront" class="countdown-overlay hidden">5</div>
         </div>
+        <div id="statusFront" class="scan-status-pill hidden"></div>
       </div>
 
       <!-- Side View Bay -->
@@ -99,19 +114,26 @@
           <h2>03 &middot; Side Profile</h2>
           <div style="display:flex;gap:8px;">
             <button type="button" id="btnCamSide" class="btn btn-ghost btn-sm">Use Webcam</button>
-            <button type="button" id="btnSnapSide" class="btn btn-volt btn-sm hidden">Snap (3s)</button>
+            <button type="button" id="btnSnapSide" class="btn btn-volt btn-sm hidden">Snap (5s)</button>
           </div>
         </div>
         <div class="scan-drop" id="dropSide">
           <input type="file" id="fileSide" accept="image/*" hidden />
           <video id="vidSide" class="hidden" autoplay playsinline muted></video>
           <img id="prevSide" class="hidden" alt="Side view preview" />
+          <canvas id="ovSide" class="scan-overlay-canvas hidden"></canvas>
+          <div id="guideSide" class="scan-guide hidden">
+            <span class="guide-label top">HEAD LINE (90&deg; SIDE)</span>
+            <div class="guide-box side"></div>
+            <span class="guide-label bottom">HEELS LINE</span>
+          </div>
           <div id="phSide" class="scan-placeholder">
             <strong>Drop Side Full-Body Photo</strong>
             <span>Turn 90&deg; sideways at the same camera distance, full profile visible.</span>
           </div>
-          <div id="cdSide" class="countdown-overlay hidden">3</div>
+          <div id="cdSide" class="countdown-overlay hidden">5</div>
         </div>
+        <div id="statusSide" class="scan-status-pill hidden"></div>
       </div>
     </div>
 

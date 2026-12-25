@@ -187,6 +187,131 @@ def _measure_band_span(
     return starts[med_idx], ends[med_idx], widths[med_idx], isolated_any
 
 
+def _synthesize_pose_guided_mask(
+    image_rgb: np.ndarray,
+    landmarks: List[LandmarkPoint],
+    view: str,
+) -> np.ndarray:
+    """Pure NumPy/Pillow pose-guided background-difference silhouette fallback.
+
+    Used automatically whenever a browser or MediaPipe segmentation mask is
+    sparse/empty or bleeds across the background. Combines outer-strip background
+    color distance inside an anatomical skeleton corridor with a conservative
+    inner body core so scanline extraction never hard-fails on valid poses.
+    """
+    h, w = image_rgb.shape[:2]
+    lm_map = _lm_by_idx(landmarks)
+
+    ys_vis = [lm.py for lm in landmarks if lm.visibility >= 0.15 and 0 <= lm.py <= h]
+    if len(ys_vis) >= 2:
+        y_min = max(0.0, min(ys_vis))
+        y_max = min(float(h - 1), max(ys_vis))
+        span = max(y_max - y_min, 0.25 * h)
+    else:
+        y_min, y_max, span = 0.08 * h, 0.92 * h, 0.84 * h
+
+    sh = _avg_visible_point(lm_map, [LM_LEFT_SHOULDER, LM_RIGHT_SHOULDER], min_vis=0.15)
+    hp = _avg_visible_point(lm_map, [LM_LEFT_HIP, LM_RIGHT_HIP], min_vis=0.15)
+    head = _avg_visible_point(lm_map, [LM_NOSE, LM_LEFT_EYE, LM_RIGHT_EYE, LM_LEFT_EAR, LM_RIGHT_EAR], min_vis=0.15)
+
+    cx_sh = sh[0] if sh else w * 0.5
+    y_sh = sh[1] if sh else y_min + 0.185 * span
+    cx_hp = hp[0] if hp else cx_sh
+    y_hp = hp[1] if hp else y_min + 0.515 * span
+    torso_h = max(y_hp - y_sh, 0.18 * span)
+
+    if view == "front" and LM_LEFT_SHOULDER in lm_map and LM_RIGHT_SHOULDER in lm_map:
+        sh_half = max(abs(lm_map[LM_LEFT_SHOULDER].px - lm_map[LM_RIGHT_SHOULDER].px) * 0.68, 0.10 * span)
+    else:
+        sh_half = 0.11 * span if view == "side" else 0.13 * span
+
+    if view == "front" and LM_LEFT_HIP in lm_map and LM_RIGHT_HIP in lm_map:
+        hp_half = max(abs(lm_map[LM_LEFT_HIP].px - lm_map[LM_RIGHT_HIP].px) * 0.72, 0.08 * span)
+    else:
+        hp_half = 0.095 * span if view == "side" else 0.11 * span
+
+    # Build expanded anatomical search corridor & conservative inner body core
+    corridor_pil = Image.new("L", (w, h), 0)
+    core_pil = Image.new("L", (w, h), 0)
+    cd = ImageDraw.Draw(corridor_pil)
+    kd = ImageDraw.Draw(core_pil)
+
+    head_rx = max(8.0, (0.055 if view == "front" else 0.065) * span)
+    head_ry = max(10.0, 0.072 * span)
+    hx = head[0] if head else cx_sh
+    hy = head[1] if head else max(head_ry, y_sh - 0.10 * span)
+
+    cd.ellipse([(hx - head_rx * 1.45, hy - head_ry * 1.35), (hx + head_rx * 1.45, hy + head_ry * 1.2)], fill=255)
+    kd.ellipse([(hx - head_rx * 0.85, hy - head_ry * 0.85), (hx + head_rx * 0.85, hy + head_ry * 0.85)], fill=255)
+
+    # Neck
+    neck_r = max(5.0, 0.036 * span)
+    cd.line([(hx, hy + head_ry * 0.6), (cx_sh, y_sh)], fill=255, width=int(neck_r * 3.0))
+    kd.line([(hx, hy + head_ry * 0.6), (cx_sh, y_sh)], fill=255, width=int(neck_r * 1.8))
+
+    # Torso polygon (expanded corridor vs realistic inner core)
+    for drawer, mult in ((cd, 1.55), (kd, 0.82)):
+        sw_m = sh_half * mult
+        hw_m = hp_half * mult
+        ww_m = min(sw_m, hw_m) * (0.94 if mult > 1.0 else 0.86)
+        y_wa = y_sh + 0.62 * torso_h
+        cx_wa = cx_sh + 0.62 * (cx_hp - cx_sh)
+        poly = [
+            (cx_sh - sw_m, y_sh - 0.02 * span),
+            (cx_sh + sw_m, y_sh - 0.02 * span),
+            (cx_wa + ww_m, y_wa),
+            (cx_hp + hw_m, y_hp + 0.03 * span),
+            (cx_hp - hw_m, y_hp + 0.03 * span),
+            (cx_wa - ww_m, y_wa),
+        ]
+        drawer.polygon(poly, fill=255)
+
+    # Limbs along detected skeleton edges
+    limb_edges = [
+        (11, 13, 0.038), (13, 15, 0.032),
+        (12, 14, 0.038), (14, 16, 0.032),
+        (23, 25, 0.062), (25, 27, 0.045), (27, 29, 0.038), (27, 31, 0.038),
+        (24, 26, 0.062), (26, 28, 0.045), (28, 30, 0.038), (28, 32, 0.038),
+    ]
+    for a, b, width_frac in limb_edges:
+        if a in lm_map and b in lm_map and lm_map[a].visibility >= 0.15 and lm_map[b].visibility >= 0.15:
+            p1 = (lm_map[a].px, lm_map[a].py)
+            p2 = (lm_map[b].px, lm_map[b].py)
+            cd.line([p1, p2], fill=255, width=max(8, int(width_frac * span * 2.2)))
+            kd.line([p1, p2], fill=255, width=max(5, int(width_frac * span * 1.1)))
+
+    corridor = np.asarray(corridor_pil, dtype=np.uint8) > 127
+    core = np.asarray(core_pil, dtype=np.uint8) > 127
+
+    # Background color estimation from image borders outside the subject corridor
+    border_mask = np.zeros((h, w), dtype=bool)
+    bx = max(4, int(w * 0.08))
+    by = max(4, int(h * 0.05))
+    border_mask[:, :bx] = True
+    border_mask[:, w - bx :] = True
+    border_mask[:by, :] = True
+    bg_samples = image_rgb[border_mask & (~corridor)].astype(np.float32)
+    if bg_samples.shape[0] < 32:
+        bg_samples = image_rgb[border_mask].astype(np.float32)
+
+    if bg_samples.shape[0] >= 16:
+        bg_med = np.median(bg_samples, axis=0)
+        bg_dist = np.linalg.norm(bg_samples - bg_med, axis=1)
+        bg_mad = float(np.median(bg_dist))
+        thresh = max(22.0, min(62.0, 2.6 * bg_mad + 18.0))
+        img_f = image_rgb.astype(np.float32)
+        dist_map = np.linalg.norm(img_f - bg_med[None, None, :], axis=2)
+        seg = (corridor & (dist_map >= thresh)) | core
+    else:
+        seg = core
+
+    mask_u8 = clean_silhouette_mask(seg.astype(np.uint8) * 255)
+    cov = float(np.count_nonzero(mask_u8)) / float(max(h * w, 1))
+    if cov < 0.02 or cov > 0.85:
+        mask_u8 = clean_silhouette_mask(core.astype(np.uint8) * 255)
+    return mask_u8
+
+
 def estimate_view_scale_and_quality(
     view: str,
     image_rgb: np.ndarray,
@@ -272,15 +397,21 @@ def estimate_view_scale_and_quality(
         if head_ys.size > 0 and head_ys[0] <= hy:
             y_top_px = float(head_ys[0])
 
-    heel_pts = [lm_map[i] for i in (LM_LEFT_HEEL, LM_RIGHT_HEEL) if i in lm_map and lm_map[i].visibility >= 0.40]
+    heel_pts = [lm_map[i] for i in (LM_LEFT_HEEL, LM_RIGHT_HEEL) if i in lm_map and lm_map[i].visibility >= 0.25]
+    ankle_pts = [lm_map[i] for i in (LM_LEFT_ANKLE, LM_RIGHT_ANKLE) if i in lm_map and lm_map[i].visibility >= 0.25]
     if heel_pts:
         lm_heel_y = float(max(p.py for p in heel_pts))
-        if 0 <= lm_heel_y < h and abs(mask_bottom_y - lm_heel_y) <= 0.08 * h:
+        if 0 <= lm_heel_y < h and abs(mask_bottom_y - lm_heel_y) <= 0.09 * h:
             y_heel_px = 0.55 * lm_heel_y + 0.45 * mask_bottom_y
         elif y_top_px + 40 < lm_heel_y < h:
             y_heel_px = lm_heel_y
         else:
             y_heel_px = mask_bottom_y
+    elif ankle_pts:
+        lm_ankle_y = float(max(p.py for p in ankle_pts))
+        est_heel_y = min(float(h - 1), lm_ankle_y + 0.045 * max(lm_ankle_y - y_top_px, 40.0))
+        y_heel_px = 0.5 * est_heel_y + 0.5 * mask_bottom_y if abs(mask_bottom_y - est_heel_y) <= 0.10 * h else mask_bottom_y
+        warnings.append("Heel landmarks partially occluded; estimated heel line from ankles & silhouette base.")
     else:
         warnings.append("Heel landmarks partially occluded; using silhouette base for height scale.")
         y_heel_px = mask_bottom_y
@@ -544,12 +675,29 @@ def compute_dual_view_anthropometry(
     front_mask = clean_silhouette_mask(front_mask_raw)
     side_mask = clean_silhouette_mask(side_mask_raw)
 
+    front_mask_repaired = False
+    side_mask_repaired = False
+    f_cov = float(np.count_nonzero(front_mask)) / float(max(front_mask.size, 1))
+    s_cov = float(np.count_nonzero(side_mask)) / float(max(side_mask.size, 1))
+    if np.where(front_mask.any(axis=1))[0].size < 20 or f_cov < 0.015 or f_cov > 0.86:
+        front_mask = _synthesize_pose_guided_mask(front_bgr, front_landmarks, "front")
+        front_mask_repaired = True
+    if np.where(side_mask.any(axis=1))[0].size < 20 or s_cov < 0.015 or s_cov > 0.86:
+        side_mask = _synthesize_pose_guided_mask(side_bgr, side_landmarks, "side")
+        side_mask_repaired = True
+
     y_top_f, y_heel_f, alpha_f, q_front = estimate_view_scale_and_quality(
         "front", front_bgr, front_landmarks, front_mask, height_cm
     )
     y_top_s, y_heel_s, alpha_s, q_side = estimate_view_scale_and_quality(
         "side", side_bgr, side_landmarks, side_mask, height_cm
     )
+    if front_mask_repaired:
+        q_front.warnings.append("Silhouette mask repaired via pose-guided segmentation fallback.")
+        q_front.quality_score = round(max(0.05, q_front.quality_score - 0.10), 3)
+    if side_mask_repaired:
+        q_side.warnings.append("Silhouette mask repaired via pose-guided segmentation fallback.")
+        q_side.quality_score = round(max(0.05, q_side.quality_score - 0.10), 3)
 
     fh, fw = front_bgr.shape[:2]
     sh_h, sh_w = side_bgr.shape[:2]

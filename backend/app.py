@@ -104,7 +104,12 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
-def _parse_landmark_dicts(raw_list: Optional[List[Dict[str, Any]]], w: int, h: int) -> Optional[List[LandmarkPoint]]:
+def _parse_landmark_dicts(
+    raw_list: Optional[List[Dict[str, Any]]],
+    w: int,
+    h: int,
+    force_scale_from_norm: bool = False,
+) -> Optional[List[LandmarkPoint]]:
     if not raw_list:
         return None
     out: List[LandmarkPoint] = []
@@ -112,8 +117,12 @@ def _parse_landmark_dicts(raw_list: Optional[List[Dict[str, Any]]], w: int, h: i
         idx = int(item.get("index", i))
         x = float(item.get("x", 0.0))
         y = float(item.get("y", 0.0))
-        px = float(item.get("px", x * w))
-        py = float(item.get("py", y * h))
+        if force_scale_from_norm:
+            px = max(0.0, min(float(w), x * w))
+            py = max(0.0, min(float(h), y * h))
+        else:
+            px = float(item.get("px", x * w))
+            py = float(item.get("py", y * h))
         name = str(item.get("name", LANDMARK_NAMES[idx] if idx < len(LANDMARK_NAMES) else f"lm_{idx}"))
         out.append(
             LandmarkPoint(
@@ -357,8 +366,8 @@ async def analyze_anthropometry_extracted(
         sh, sw = side_rgb.shape[:2]
         f_mask = decode_mask_bytes(await front_mask.read(), (fw, fh))
         s_mask = decode_mask_bytes(await side_mask.read(), (sw, sh))
-        f_lms = _parse_landmark_dicts(json.loads(front_landmarks_json), fw, fh) or []
-        s_lms = _parse_landmark_dicts(json.loads(side_landmarks_json), sw, sh) or []
+        f_lms = _parse_landmark_dicts(json.loads(front_landmarks_json), fw, fh, force_scale_from_norm=True) or []
+        s_lms = _parse_landmark_dicts(json.loads(side_landmarks_json), sw, sh, force_scale_from_norm=True) or []
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Invalid extracted payload: {exc}") from exc
 
