@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Live Camera Trainer — FITFORM</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=JetBrains+Mono:wght@500;700&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <header class="site-nav">
+    <a href="/" class="nav-brand">
+      <span class="nav-brand-dot"></span>
+      FITFORM
+    </a>
+    <nav class="nav-links">
+      <a href="/" class="nav-link">Home</a>
+      <a href="/workout" class="nav-link active">Live Camera</a>
+      <a href="/scan" class="nav-link">Body Scan</a>
+      <a href="/report" class="nav-link">Report &amp; 3D</a>
+    </nav>
+    <a href="/scan" class="nav-cta">Body Scan &rarr;</a>
+  </header>
+
+  <main class="page-wrap">
+    <div class="page-head">
+      <div>
+        <h1>Live Camera Trainer</h1>
+        <p class="page-sub">Real-time 60 FPS joint tracking on your laptop camera. Pick an exercise, step into view, and move.</p>
+      </div>
+
+      <div class="exercise-switcher" id="exerciseSwitcher">
+        <button class="ex-btn active" data-ex="squat">Squat</button>
+        <button class="ex-btn" data-ex="pushup">Push-up</button>
+        <button class="ex-btn" data-ex="bicep_curl">Bicep Curl</button>
+        <button class="ex-btn" data-ex="lunge">Lunge</button>
+        <button class="ex-btn plank" data-ex="plank">Plank Hold</button>
+      </div>
+    </div>
+
+    <div class="workout-grid">
+      <!-- LEFT: FULL-BLEED LAPTOP CAMERA STAGE -->
+      <div class="camera-stage-wrap">
+        <div id="viewportGrid" class="camera-viewport-grid">
+          <!-- Primary Camera Viewport (Laptop / Side View) -->
+          <div class="cam-viewport" id="primaryViewport">
+            <video id="sideVideo" class="cam-video mirrored" autoplay playsinline muted></video>
+            <canvas id="sideCanvas" class="cam-overlay-canvas"></canvas>
+
+            <div class="cam-hud-top">
+              <span id="liveEnginePill" class="hud-pill"><span class="dot"></span> CAMERA IDLE</span>
+              <span id="liveFpsPill" class="hud-pill">0 FPS</span>
+            </div>
+
+            <!-- Bold Initial Start Cover -->
+            <div id="camStartCover" class="cam-start-cover">
+              <h2>Activate Laptop Camera</h2>
+              <p>
+                Detects all 33 body joints locally at 60 FPS with zero video lag, overlays live knee/elbow/hip angles, and tracks your form automatically.
+              </p>
+              <div style="display:flex;gap:12px;flex-wrap:wrap;justify-content:center;">
+                <button id="btnActivateCam" class="btn btn-volt btn-lg">Enable Laptop Camera</button>
+                <button id="btnLaunchSimQuick" class="btn btn-ghost btn-lg">Try Demo Simulator</button>
+              </div>
+              <div id="camErrorBox" class="alert-err hidden" style="max-width:460px;"></div>
+            </div>
+          </div>
+
+          <!-- Optional Second Camera Viewport (Front View for Dual-Cam / Stereo 3D) -->
+          <div class="cam-viewport hidden" id="frontViewport">
+            <video id="frontVideo" class="cam-video" autoplay playsinline muted></video>
+            <canvas id="frontCanvas" class="cam-overlay-canvas"></canvas>
+            <div class="cam-hud-top">
+              <span class="hud-pill live"><span class="dot"></span> FRONT CAM &middot; CORONAL</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Clean Minimal Toolbar -->
+        <div class="cam-toolbar">
+          <div class="toolbar-group">
+            <button id="btnToggleCam" class="btn btn-volt btn-sm">Start Camera</button>
+            <button id="btnMirror" class="btn btn-ghost btn-sm">Mirror: ON</button>
+            <button id="btnVoice" class="btn btn-ghost btn-sm">Voice Coach: OFF</button>
+            <button id="btnReset" class="btn btn-ghost btn-sm">Reset</button>
+          </div>
+
+          <div class="toolbar-group">
+            <button id="btnToggleOptions" class="btn btn-ghost btn-sm">Source &amp; Dual-Cam &#9662;</button>
+            <button id="btnSaveWorkout" class="btn btn-white btn-sm">Save to Report</button>
+          </div>
+        </div>
+
+        <!-- Collapsible Advanced Source Drawer (kept cleanly out of sight by default) -->
+        <div id="optionsDrawer" class="hidden" style="padding:16px 20px;border-top:1px solid var(--line);background:var(--bg);display:flex;gap:16px;flex-wrap:wrap;align-items:center;">
+          <div style="display:flex;align-items:center;gap:8px;">
+            <span class="mono-tag">Source:</span>
+            <select id="sourceMode" style="padding:7px 12px;font-size:0.84rem;">
+              <option value="laptop_cam" selected>Laptop Camera (Real-Time 60 FPS)</option>
+              <option value="dual_cam">Dual Cameras (Side + Front + Stereo 3D)</option>
+              <option value="video_file">Local Exercise Video File</option>
+              <option value="simulator">Interactive Demo Simulator</option>
+            </select>
+          </div>
+
+          <div id="camSelectWrap" style="display:flex;align-items:center;gap:8px;">
+            <span class="mono-tag">Cam 1:</span>
+            <select id="selectCam1" style="padding:7px 12px;font-size:0.84rem;max-width:210px;"></select>
+            <span id="cam2Wrap" class="hidden" style="display:inline-flex;align-items:center;gap:8px;">
+              <span class="mono-tag">Front Cam:</span>
+              <select id="selectCam2" style="padding:7px 12px;font-size:0.84rem;max-width:210px;"></select>
+            </span>
+          </div>
+
+          <div id="videoFileWrap" class="hidden">
+            <input type="file" id="localVideoInput" accept="video/*" style="padding:6px;font-size:0.82rem;" />
+          </div>
+
+          <div id="simModeWrap" class="hidden" style="display:flex;align-items:center;gap:8px;">
+            <span class="mono-tag">Sim Form:</span>
+            <select id="simFormSelect" style="padding:7px 12px;font-size:0.84rem;">
+              <option value="good">Optimal Form</option>
+              <option value="plank_sag">Plank Hip Sag</option>
+              <option value="plank_pike">Plank Hip Pike</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <!-- RIGHT: BOLD MINIMALIST TELEMETRY HUD -->
+      <aside class="hud-sidebar">
+        <!-- Giant Counter / Plank Hold Chronometer -->
+        <div id="counterBox" class="hero-counter-box">
+          <div id="counterKicker" class="counter-kicker">REPETITIONS</div>
+          <div id="giantValue" class="giant-number">00</div>
+          <div id="phaseBanner" class="phase-banner">READY</div>
+
+          <!-- Bilateral Lunge Row -->
+          <div id="lungeRow" class="sub-metrics-row hidden">
+            <div>
+              <div class="sub-metric-label">Left Knee</div>
+              <div id="valLeftKnee" class="sub-metric-val">--&deg;</div>
+            </div>
+            <div>
+              <div class="sub-metric-label">Right Knee</div>
+              <div id="valRightKnee" class="sub-metric-val">--&deg;</div>
+            </div>
+            <div>
+              <div class="sub-metric-label">L / R Reps</div>
+              <div id="valLungeLR" class="sub-metric-val">0 / 0</div>
+            </div>
+          </div>
+
+          <!-- Time-Based Plank Row (Rep Counter Strictly Disabled) -->
+          <div id="plankRow" class="sub-metrics-row hidden">
+            <div>
+              <div class="sub-metric-label">Best Hold</div>
+              <div id="valBestHold" class="sub-metric-val">0.0s</div>
+            </div>
+            <div>
+              <div class="sub-metric-label">Body Line</div>
+              <div id="valBodyLine" class="sub-metric-val">--&deg;</div>
+            </div>
+            <div>
+              <div class="sub-metric-label">Rep Count</div>
+              <div class="sub-metric-val" style="color:var(--amber);font-size:1.35rem;padding-top:6px;">OFF</div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Primary & Alignment Angle Tiles -->
+        <div class="angle-strip">
+          <div class="stat-tile">
+            <div class="lbl" id="primaryAngleLabel">Knee Angle</div>
+            <div class="val" id="valPrimaryAngle">--&deg;</div>
+          </div>
+          <div class="stat-tile">
+            <div class="lbl">Tracking Confidence</div>
+            <div class="val" id="valConfidence">--%</div>
+          </div>
+        </div>
+
+        <!-- Real-Time Posture Coaching -->
+        <div class="coaching-box">
+          <div class="card-title-row" style="margin-bottom:8px;">
+            <h3>Live Coaching</h3>
+            <span id="formTag" class="mono-tag">IDLE</span>
+          </div>
+          <ul id="coachingList" class="coaching-list">
+            <li>Click <strong>Enable Laptop Camera</strong> and position your body sideways to the lens for crisp joint angle tracking.</li>
+          </ul>
+        </div>
+
+        <!-- Compact Angle Waveform -->
+        <div class="coaching-box">
+          <div class="card-title-row" style="margin-bottom:8px;">
+            <h3>Joint Angle Wave</h3>
+            <span id="thresholdTag" class="mono-tag">&le;100&deg; / &ge;156&deg;</span>
+          </div>
+          <canvas id="sparkCanvas" width="380" height="84" class="spark-canvas"></canvas>
+        </div>
+      </aside>
+    </div>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/static/js/workout.js"></script>
+</body>
+</html>

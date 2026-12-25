@@ -1,0 +1,106 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Report &amp; Stereo 3D Lab — FITFORM</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=JetBrains+Mono:wght@500;700&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <header class="site-nav">
+    <a href="/" class="nav-brand">
+      <span class="nav-brand-dot"></span>
+      FITFORM
+    </a>
+    <nav class="nav-links">
+      <a href="/" class="nav-link">Home</a>
+      <a href="/workout" class="nav-link">Live Camera</a>
+      <a href="/scan" class="nav-link">Body Scan</a>
+      <a href="/report" class="nav-link active">Report &amp; 3D</a>
+    </nav>
+    <a href="/workout" class="nav-cta">Live Camera &rarr;</a>
+  </header>
+
+  <main class="page-wrap">
+    <div class="page-head">
+      <div>
+        <h1>Combined Report &amp; Stereo 3D Lab</h1>
+        <p class="page-sub">
+          Your unified FitForm dossier uniting Dual-View Anthropometry, IFIS confidence, logged Exercise sessions, and optional calibrated Three.js 3D Stereo Triangulation.
+        </p>
+      </div>
+      <div class="no-print" style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button id="btnRefresh" class="btn btn-ghost btn-sm">Refresh</button>
+        <button id="btnExportJson" class="btn btn-ghost btn-sm">Export JSON</button>
+        <button id="btnPrint" class="btn btn-volt btn-sm">Print / Save PDF</button>
+      </div>
+    </div>
+
+    <!-- Unified Report Container (Block 110) -->
+    <section id="reportRoot" style="display:flex;flex-direction:column;gap:20px;"></section>
+
+    <!-- Optional Stereo 3D Lab powered by Three.js (Block 109) -->
+    <section class="surface-card no-print" style="margin-top:28px;">
+      <div class="card-title-row">
+        <div>
+          <h2>Optional Calibrated Stereo 3D Lab (Three.js WebGL)</h2>
+          <p style="margin:4px 0 0;color:var(--muted);font-size:0.88rem;">
+            Triangulates front &amp; side landmarks into true 3D coordinates when valid calibration matrices are loaded; falls back safely to 2D otherwise.
+          </p>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;">
+          <button id="btnLoadSampleRig" class="btn btn-volt btn-sm">Load 90&deg; Sample Rig</button>
+          <button id="btnTestBadRig" class="btn btn-danger btn-sm">Test Invalid Matrix</button>
+          <button id="btnDisableStereo" class="btn btn-ghost btn-sm">Disable</button>
+        </div>
+      </div>
+
+      <div class="two-col">
+        <!-- Real Three.js 3D Viewport -->
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;gap:8px;flex-wrap:wrap;">
+            <span id="stereoBanner" class="mono-tag">STATUS: 2D FALLBACK MODE</span>
+            <div style="display:flex;gap:8px;align-items:center;">
+              <select id="demoExSelect" style="padding:6px 10px;font-size:0.82rem;">
+                <option value="squat">Squat 3D</option>
+                <option value="lunge">Lunge 3D</option>
+                <option value="bicep_curl">Bicep Curl 3D</option>
+                <option value="plank">Plank 3D</option>
+              </select>
+              <button id="btnAnimate3D" class="btn btn-white btn-sm">Animate 3D</button>
+            </div>
+          </div>
+
+          <div id="threeStereoHost" class="three-stereo-viewport"></div>
+          <div id="stereoReadout" class="mono-tag" style="margin-top:10px;">Drag to orbit 3D skeleton &middot; Load sample rig or upload JSON to triangulate.</div>
+        </div>
+
+        <!-- Calibration JSON Panel -->
+        <div>
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px;">
+            <span class="mono-tag">Stereo Calibration JSON (K1, D1, K2, D2, R, T)</span>
+            <label for="uploadCalib" class="btn btn-ghost btn-sm" style="cursor:pointer;">Upload JSON</label>
+            <input type="file" id="uploadCalib" accept=".json,application/json" hidden />
+          </div>
+          <div id="stereoErrBox" class="alert-err hidden" style="margin:0 0 10px;"></div>
+          <textarea id="calibEditor" rows="14" spellcheck="false" style="width:100%;font-family:var(--font-mono);font-size:0.76rem;line-height:1.45;"></textarea>
+          <button id="btnApplyCalib" class="btn btn-ghost full-w" style="margin-top:10px;">Validate &amp; Apply Calibration</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Patent Figure 1 Reference Architecture -->
+    <details class="math-drawer no-print">
+      <summary>System Architecture Reference &mdash; Figure 1 (Blocks 100&ndash;110)</summary>
+      <div id="archBlocksGrid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:10px;margin-top:16px;"></div>
+    </details>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/static/js/report.js"></script>
+</body>
+</html>

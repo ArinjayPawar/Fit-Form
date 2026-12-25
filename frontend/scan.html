@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Dual-View Body Scan — FITFORM</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=JetBrains+Mono:wght@500;700&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <header class="site-nav">
+    <a href="/" class="nav-brand">
+      <span class="nav-brand-dot"></span>
+      FITFORM
+    </a>
+    <nav class="nav-links">
+      <a href="/" class="nav-link">Home</a>
+      <a href="/workout" class="nav-link">Live Camera</a>
+      <a href="/scan" class="nav-link active">Body Scan</a>
+      <a href="/report" class="nav-link">Report &amp; 3D</a>
+    </nav>
+    <a href="/workout" class="nav-cta">Live Camera &rarr;</a>
+  </header>
+
+  <main class="page-wrap">
+    <div class="page-head">
+      <div>
+        <h1>Dual-View Body Scan</h1>
+        <p class="page-sub">
+          Upload or capture full-body Front &amp; Side views. FitForm estimates Shoulder, Waist &amp; Hip circumferences via Ramanujan ellipses, computes BMI, WHR, WHtR, ABSI &amp; V-Taper, and quantifies confidence with Atanassov Fuzzy Logic.
+        </p>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn btn-ghost btn-sm" data-preset="athletic">Athletic Demo</button>
+        <button class="btn btn-ghost btn-sm" data-preset="balanced">Balanced Demo</button>
+        <button class="btn btn-danger btn-sm" data-preset="high_uncertainty">Test Low-Confidence (&pi;)</button>
+      </div>
+    </div>
+
+    <!-- Clean 3-Column Input Studio -->
+    <div class="scan-grid">
+      <form id="scanForm" class="surface-card">
+        <div class="card-title-row">
+          <h2>01 &middot; Biometrics</h2>
+        </div>
+        <div class="field-group">
+          <label for="inHeight">Height (cm)</label>
+          <input id="inHeight" type="number" step="0.1" min="85" max="250" value="176.0" required />
+        </div>
+        <div class="field-group">
+          <label for="inWeight">Weight (kg)</label>
+          <input id="inWeight" type="number" step="0.1" min="25" max="300" value="73.5" required />
+        </div>
+        <div class="field-group">
+          <label for="inSex">Reference Band</label>
+          <select id="inSex">
+            <option value="unspecified">General</option>
+            <option value="male" selected>Male</option>
+            <option value="female">Female</option>
+          </select>
+        </div>
+
+        <button id="btnRunScan" type="submit" class="btn btn-volt full-w" style="margin-top:10px;">
+          Analyze Body Scan &rarr;
+        </button>
+        <div id="scanErr" class="alert-err hidden"></div>
+      </form>
+
+      <!-- Front View Bay -->
+      <div class="surface-card">
+        <div class="card-title-row">
+          <h2>02 &middot; Front View</h2>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="btnCamFront" class="btn btn-ghost btn-sm">Use Webcam</button>
+            <button type="button" id="btnSnapFront" class="btn btn-volt btn-sm hidden">Snap (3s)</button>
+          </div>
+        </div>
+        <div class="scan-drop" id="dropFront">
+          <input type="file" id="fileFront" accept="image/*" hidden />
+          <video id="vidFront" class="hidden" autoplay playsinline muted></video>
+          <img id="prevFront" class="hidden" alt="Front view preview" />
+          <div id="phFront" class="scan-placeholder">
+            <strong>Drop Front Full-Body Photo</strong>
+            <span>Stand tall, head to heels visible, arms slightly away from waist.</span>
+          </div>
+          <div id="cdFront" class="countdown-overlay hidden">3</div>
+        </div>
+      </div>
+
+      <!-- Side View Bay -->
+      <div class="surface-card">
+        <div class="card-title-row">
+          <h2>03 &middot; Side Profile</h2>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="btnCamSide" class="btn btn-ghost btn-sm">Use Webcam</button>
+            <button type="button" id="btnSnapSide" class="btn btn-volt btn-sm hidden">Snap (3s)</button>
+          </div>
+        </div>
+        <div class="scan-drop" id="dropSide">
+          <input type="file" id="fileSide" accept="image/*" hidden />
+          <video id="vidSide" class="hidden" autoplay playsinline muted></video>
+          <img id="prevSide" class="hidden" alt="Side view preview" />
+          <div id="phSide" class="scan-placeholder">
+            <strong>Drop Side Full-Body Photo</strong>
+            <span>Turn 90&deg; sideways at the same camera distance, full profile visible.</span>
+          </div>
+          <div id="cdSide" class="countdown-overlay hidden">3</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bold Results Reveal -->
+    <section id="scanResults" class="hidden">
+      <!-- IFIS Verdict Hero -->
+      <div id="verdictHero" class="verdict-hero">
+        <div style="max-width:680px;">
+          <div class="mono-tag" style="color:var(--volt);">ATANASSOV INTUITIONISTIC FUZZY VERDICT</div>
+          <h2 id="verdictTitle">&mdash;</h2>
+          <p id="verdictSummary" style="margin:0;color:#cbd5e1;"></p>
+        </div>
+        <div class="verdict-kpis">
+          <div>
+            <div class="mono-tag">Fitness Index</div>
+            <div id="kpiFitness" class="verdict-kpi-num">&mdash;</div>
+          </div>
+          <div>
+            <div class="mono-tag">Confidence</div>
+            <div id="kpiConfidence" class="verdict-kpi-num">&mdash;</div>
+          </div>
+          <div>
+            <div class="mono-tag">Hesitation &pi;</div>
+            <div id="kpiPi" class="verdict-kpi-num">&mdash;</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Giant Circumferences Strip -->
+      <div id="circStrip" class="circ-strip"></div>
+
+      <!-- 5 Anthropometric Indices Strip -->
+      <div id="indicesStrip" class="indices-strip"></div>
+
+      <!-- Annotated Front, Side & Elliptical Cross-Sections -->
+      <div class="scan-visuals-grid">
+        <div class="surface-card">
+          <div class="card-title-row">
+            <h3>Front Scanlines</h3>
+            <div class="seg-group" id="segFront">
+              <button class="seg-item active" data-mode="annotated">Scanlines</button>
+              <button class="seg-item" data-mode="silhouette">Mask</button>
+            </div>
+          </div>
+          <div class="img-frame"><img id="resFrontImg" alt="Annotated front view" /></div>
+          <div id="metaFront" class="mono-tag" style="margin-top:10px;"></div>
+        </div>
+
+        <div class="surface-card">
+          <div class="card-title-row">
+            <h3>Side Scanlines</h3>
+            <div class="seg-group" id="segSide">
+              <button class="seg-item active" data-mode="annotated">Scanlines</button>
+              <button class="seg-item" data-mode="silhouette">Mask</button>
+            </div>
+          </div>
+          <div class="img-frame"><img id="resSideImg" alt="Annotated side view" /></div>
+          <div id="metaSide" class="mono-tag" style="margin-top:10px;"></div>
+        </div>
+
+        <div class="surface-card">
+          <div class="card-title-row">
+            <h3>Elliptical Sections</h3>
+            <span class="mono-tag">Ramanujan C_k</span>
+          </div>
+          <canvas id="ellipseCanvas" width="420" height="330" style="width:100%;height:auto;background:#000;border-radius:12px;display:block;"></canvas>
+          <p id="scanDisclaimer" style="font-size:0.78rem;color:var(--muted);margin:14px 0 0;"></p>
+        </div>
+      </div>
+
+      <!-- Expandable IFIS Math & Uncertainty Diagnostics (keeps page bold & clean!) -->
+      <details class="math-drawer" open>
+        <summary>Inspect Atanassov IFIS Triplets (&mu;, &nu;, &pi;) &amp; Image Quality Diagnostics</summary>
+        <div class="two-col" style="margin-top:18px;">
+          <div id="ifisTripletsBox" style="display:flex;flex-direction:column;gap:12px;"></div>
+          <div>
+            <h3 style="font-family:var(--font-display);margin:0 0 12px;text-transform:uppercase;font-size:0.95rem;">Uncertainty Factors &amp; Aggregate Math</h3>
+            <div id="uncertaintyBox" style="display:flex;flex-direction:column;gap:8px;margin-bottom:14px;"></div>
+            <div id="aggMathBox" style="display:grid;grid-template-columns:1fr 1fr;gap:8px;font-family:var(--font-mono);font-size:0.8rem;padding:14px;background:var(--bg);border-radius:10px;border:1px solid var(--line);"></div>
+          </div>
+        </div>
+      </details>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+  <script type="module" src="/static/js/scan.js"></script>
+</body>
+</html>

@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>FITFORM — Measure. Move. Master.</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Bebas+Neue&family=JetBrains+Mono:wght@500;700&family=Space+Grotesk:wght@400;500;600;700&family=Syne:wght@700;800&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <!-- Floating Minimal Nav -->
+  <header class="site-nav">
+    <a href="/" class="nav-brand">
+      <span class="nav-brand-dot"></span>
+      FITFORM
+    </a>
+    <nav class="nav-links">
+      <a href="/" class="nav-link active">Home</a>
+      <a href="/workout" class="nav-link">Live Camera</a>
+      <a href="/scan" class="nav-link">Body Scan</a>
+      <a href="/report" class="nav-link">Report &amp; 3D</a>
+    </nav>
+    <a href="/workout" class="nav-cta">Launch Camera &rarr;</a>
+  </header>
+
+  <!-- ThreeUI-Inspired Full-Bleed WebGL GLSL 3D Hero -->
+  <section class="hero-section">
+    <canvas id="heroThreeCanvas" aria-hidden="true"></canvas>
+    <div class="hero-vignette"></div>
+
+    <div class="hero-inner">
+      <div class="hero-eyebrow">
+        <span class="pulse-dot"></span>
+        COMPUTER VISION &middot; ANTHROPOMETRY &middot; LIVE BIOMECHANICS
+      </div>
+
+      <h1 class="hero-title">
+        MEASURE.
+        <span class="accent">MOVE. MASTER.</span>
+      </h1>
+
+      <p class="hero-lead">
+        Real-time laptop webcam joint tracking across Squats, Push-ups, Bicep Curls, Lunges, and Plank holds&mdash;paired with dual-view elliptical body measurement and Atanassov fuzzy uncertainty intelligence.
+      </p>
+
+      <div class="hero-actions">
+        <a href="/workout" class="btn btn-volt btn-lg">Start Live Camera &rarr;</a>
+        <a href="/scan" class="btn btn-ghost btn-lg">Dual-View Body Scan</a>
+      </div>
+
+      <div class="hero-stats">
+        <div>
+          <div class="hero-stat-num">60 FPS</div>
+          <div class="hero-stat-label">WebGL Joint Tracking</div>
+        </div>
+        <div>
+          <div class="hero-stat-num">5 MODES</div>
+          <div class="hero-stat-label">Squat &middot; Pushup &middot; Curl &middot; Lunge &middot; Plank</div>
+        </div>
+        <div>
+          <div class="hero-stat-num">DUAL-VIEW</div>
+          <div class="hero-stat-label">Ramanujan Ellipse + IFIS (&mu;, &nu;, &pi;)</div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Clean 3-Pillar Editorial Section -->
+  <section class="pillars-section">
+    <div class="section-kicker">THREE FOCUSED STUDIOS</div>
+    <h2 class="section-heading">ONE PLATFORM. ZERO CLUTTER. BUILT FOR PRECISION.</h2>
+
+    <div class="pillars-grid">
+      <a href="/workout" class="pillar-card">
+        <div class="pillar-num">01</div>
+        <h3>Live Camera Trainer</h3>
+        <p>
+          Instant laptop webcam skeleton detection. Computes live knee, elbow, and spinal alignment angles, counts clean repetitions, times horizontal plank holds with zero false reps, and coaches form in real time.
+        </p>
+        <span class="pillar-link">Open Live Camera &rarr;</span>
+      </a>
+
+      <a href="/scan" class="pillar-card">
+        <div class="pillar-num">02</div>
+        <h3>Dual-View Body Scan</h3>
+        <p>
+          Front and side silhouette segmentation scales your height to centimeters, isolates your torso from arms, estimates shoulder, waist, and hip circumferences, computes BMI, WHR, WHtR, ABSI &amp; V-Taper, and flags image uncertainty via IFIS.
+        </p>
+        <span class="pillar-link">Run Body Scan &rarr;</span>
+      </a>
+
+      <a href="/report" class="pillar-card">
+        <div class="pillar-num">03</div>
+        <h3>Report &amp; Stereo 3D</h3>
+        <p>
+          Unifies your anthropometric profile and exercise history into one printable dossier, plus an optional calibrated Three.js 3D stereo triangulation lab with automatic 2D fallback.
+        </p>
+        <span class="pillar-link">Open Report &amp; 3D Lab &rarr;</span>
+      </a>
+    </div>
+  </section>
+
+  <script type="module" src="/static/js/hero-three.js"></script>
+</body>
+</html>
