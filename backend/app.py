@@ -7,28 +7,35 @@ import math
 import mimetypes
 import time
 import uuid
-
-# Ensure strict browser-compatible MIME types on Windows for local ES modules & MediaPipe WASM
-mimetypes.add_type("application/javascript", ".mjs")
-mimetypes.add_type("application/javascript", ".js")
-mimetypes.add_type("application/wasm", ".wasm")
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Literal, Optional
 
-import cv2
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from PIL import Image, ImageDraw, ImageFilter
+from pydantic import BaseModel
+
+# Ensure strict browser-compatible MIME types on Windows & Linux for ES modules & MediaPipe WASM
+mimetypes.add_type("application/javascript", ".mjs")
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("application/wasm", ".wasm")
 
 from backend.modules.anthropometry import compute_dual_view_anthropometry
 from backend.modules.exercise import ExerciseAnalyzer, ExerciseType
 from backend.modules.ifis import evaluate_ifis
 from backend.modules.indices import DISCLAIMER_TEXT, calculate_anthropometric_indices
 from backend.modules.stereo import StereoReconstructor, make_sample_orthogonal_calibration
-from backend.modules.vision import PoseVisionEngine, decode_base64_frame, decode_image_bytes
+from backend.modules.vision import (
+    LANDMARK_NAMES,
+    PoseVisionEngine,
+    decode_base64_frame,
+    decode_image_bytes,
+    decode_mask_bytes,
+)
 from backend.schemas import (
     AnthropometryResponse,
     CombinedReport,
@@ -55,7 +62,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Core singletons (Blocks 104, 109, 110 session store)
 vision_engine = PoseVisionEngine()
 stereo_engine = StereoReconstructor()
 
@@ -66,6 +72,7 @@ class SessionStore:
     def __init__(self) -> None:
         self.latest_anthropometry: Optional[AnthropometryResponse] = None
         self.exercise_sessions: List[ExerciseSessionSummary] = []
+        self.http_analyzers: Dict[str, ExerciseAnalyzer] = {}
 
     def save_anthropometry(self, res: AnthropometryResponse) -> None:
         self.latest_anthropometry = res
@@ -77,6 +84,17 @@ class SessionStore:
     def clear_exercises(self) -> None:
         self.exercise_sessions.clear()
 
+    def get_http_analyzer(self, client_id: str, exercise: ExerciseType, reset: bool = False) -> ExerciseAnalyzer:
+        if len(self.http_analyzers) > 200:
+            self.http_analyzers.clear()
+        an = self.http_analyzers.get(client_id)
+        if an is None:
+            an = ExerciseAnalyzer(exercise=exercise)
+            self.http_analyzers[client_id] = an
+        elif reset or an.exercise != exercise:
+            an.reset(exercise=exercise)
+        return an
+
 
 store = SessionStore()
 
@@ -85,8 +103,34 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
+def _parse_landmark_dicts(raw_list: Optional[List[Dict[str, Any]]], w: int, h: int) -> Optional[List[LandmarkPoint]]:
+    if not raw_list:
+        return None
+    out: List[LandmarkPoint] = []
+    for i, item in enumerate(raw_list):
+        idx = int(item.get("index", i))
+        x = float(item.get("x", 0.0))
+        y = float(item.get("y", 0.0))
+        px = float(item.get("px", x * w))
+        py = float(item.get("py", y * h))
+        name = str(item.get("name", LANDMARK_NAMES[idx] if idx < len(LANDMARK_NAMES) else f"lm_{idx}"))
+        out.append(
+            LandmarkPoint(
+                index=idx,
+                name=name,
+                x=x,
+                y=y,
+                z=float(item.get("z", 0.0)),
+                visibility=float(item.get("visibility", 0.9)),
+                px=px,
+                py=py,
+            )
+        )
+    return out
+
+
 # ---------------------------------------------------------------------------
-# Synthetic Realistic Dual-View Demo Generator (for instant testing without photos)
+# Pure Pillow/NumPy Realistic Dual-View Demo Subject (Zero cv2 dependency!)
 # ---------------------------------------------------------------------------
 def _generate_synthetic_demo_subject(
     height_cm: float = 176.0,
@@ -105,25 +149,12 @@ def _generate_synthetic_demo_subject(
     np.ndarray,
     np.ndarray,
 ]:
-    """Generate clean, anatomically proportional front & side test silhouettes + landmarks."""
     h, w = 720, 480
     y_top = 64
     y_heel = 656
     span_px = float(y_heel - y_top)  # 592 px
     px_per_cm = span_px / height_cm
     cx = w // 2
-
-    def _draw_bg() -> np.ndarray:
-        bg = np.zeros((h, w, 3), dtype=np.uint8)
-        for row in range(h):
-            val = int(26 + 14 * (row / h))
-            bg[row, :] = (val + 6, val + 2, val)
-        # subtle calibration grid lines
-        for gx in range(0, w, 40):
-            cv2.line(bg, (gx, 0), (gx, h), (38, 42, 52), 1)
-        for gy in range(0, h, 40):
-            cv2.line(bg, (0, gy), (w, gy), (38, 42, 52), 1)
-        return bg
 
     y_sh = int(y_top + 0.185 * span_px)
     y_wa = int(y_top + 0.390 * span_px)
@@ -132,8 +163,20 @@ def _generate_synthetic_demo_subject(
     y_an = int(y_top + 0.945 * span_px)
 
     def _build_view(is_front: bool):
-        img = _draw_bg()
-        mask = np.zeros((h, w), dtype=np.uint8)
+        bg = np.zeros((h, w, 3), dtype=np.uint8)
+        rows = np.linspace(20, 36, h, dtype=np.uint8)
+        bg[:, :, 0] = rows[:, None]
+        bg[:, :, 1] = rows[:, None] + 3
+        bg[:, :, 2] = rows[:, None] + 8
+        img_pil = Image.fromarray(bg, mode="RGB")
+        bg_draw = ImageDraw.Draw(img_pil)
+        for gx in range(0, w, 40):
+            bg_draw.line([(gx, 0), (gx, h)], fill=(40, 44, 56), width=1)
+        for gy in range(0, h, 40):
+            bg_draw.line([(0, gy), (w, gy)], fill=(40, 44, 56), width=1)
+
+        mask_pil = Image.new("L", (w, h), 0)
+        md = ImageDraw.Draw(mask_pil)
 
         sw = int(round((shoulder_w_cm if is_front else shoulder_d_cm) * px_per_cm / 2.0))
         ww = int(round((waist_w_cm if is_front else waist_d_cm) * px_per_cm / 2.0))
@@ -144,29 +187,25 @@ def _generate_synthetic_demo_subject(
         neck_w = int(round(5.6 * px_per_cm))
 
         # Head + neck
-        cv2.ellipse(mask, (cx, head_cy), (head_rx, head_ry), 0, 0, 360, 255, -1)
-        cv2.rectangle(mask, (cx - neck_w, head_cy + head_ry - 6), (cx + neck_w, y_sh), 255, -1)
+        md.ellipse([(cx - head_rx, head_cy - head_ry), (cx + head_rx, head_cy + head_ry)], fill=255)
+        md.rectangle([(cx - neck_w, head_cy + head_ry - 6), (cx + neck_w, y_sh)], fill=255)
 
-        # Smooth torso polygon interpolated from shoulders -> waist -> hips
-        torso_pts = np.array(
-            [
-                [cx - sw, y_sh - 6],
-                [cx + sw, y_sh - 6],
-                [cx + int(sw * 0.96), y_sh + 14],
-                [cx + ww, y_wa],
-                [cx + hw, y_hp],
-                [cx + int(hw * 0.92), y_hp + 28],
-                [cx - int(hw * 0.92), y_hp + 28],
-                [cx - hw, y_hp],
-                [cx - ww, y_wa],
-                [cx - int(sw * 0.96), y_sh + 14],
-            ],
-            dtype=np.int32,
-        )
-        cv2.fillPoly(mask, [torso_pts], 255)
+        # Torso polygon
+        torso_pts = [
+            (cx - sw, y_sh - 6),
+            (cx + sw, y_sh - 6),
+            (cx + int(sw * 0.96), y_sh + 14),
+            (cx + ww, y_wa),
+            (cx + hw, y_hp),
+            (cx + int(hw * 0.92), y_hp + 28),
+            (cx - int(hw * 0.92), y_hp + 28),
+            (cx - hw, y_hp),
+            (cx - ww, y_wa),
+            (cx - int(sw * 0.96), y_sh + 14),
+        ]
+        md.polygon(torso_pts, fill=255)
 
         if is_front:
-            # Arms held in slight A-pose (clear gap from waist & hips)
             sh_l = (cx - int(sw * 0.85), y_sh + 4)
             sh_r = (cx + int(sw * 0.85), y_sh + 4)
             el_l = (cx - int(sw * 1.18), int(y_sh + 0.56 * (y_hp - y_sh)))
@@ -174,35 +213,34 @@ def _generate_synthetic_demo_subject(
             wr_l = (cx - int(sw * 1.38), y_hp + 16)
             wr_r = (cx + int(sw * 1.38), y_hp + 16)
             arm_t = max(12, int(round(4.4 * px_per_cm)))
-            cv2.line(mask, sh_l, el_l, 255, arm_t)
-            cv2.line(mask, el_l, wr_l, 255, int(arm_t * 0.82))
-            cv2.line(mask, sh_r, el_r, 255, arm_t)
-            cv2.line(mask, el_r, wr_r, 255, int(arm_t * 0.82))
+            md.line([sh_l, el_l], fill=255, width=arm_t)
+            md.line([el_l, wr_l], fill=255, width=int(arm_t * 0.82))
+            md.line([sh_r, el_r], fill=255, width=arm_t)
+            md.line([el_r, wr_r], fill=255, width=int(arm_t * 0.82))
 
-            # Legs
             leg_off = int(hw * 0.44)
             thigh_t = max(18, int(round(7.6 * px_per_cm)))
             calf_t = max(14, int(round(5.4 * px_per_cm)))
             for sgn in (-1, 1):
-                cv2.line(mask, (cx + sgn * leg_off, y_hp + 14), (cx + sgn * int(leg_off * 0.95), y_kn), 255, thigh_t)
-                cv2.line(mask, (cx + sgn * int(leg_off * 0.95), y_kn), (cx + sgn * int(leg_off * 0.92), y_heel - 8), 255, calf_t)
-                cv2.ellipse(mask, (cx + sgn * int(leg_off * 0.96), y_heel - 4), (16, 6), 0, 0, 360, 255, -1)
+                md.line([(cx + sgn * leg_off, y_hp + 14), (cx + sgn * int(leg_off * 0.95), y_kn)], fill=255, width=thigh_t)
+                md.line([(cx + sgn * int(leg_off * 0.95), y_kn), (cx + sgn * int(leg_off * 0.92), y_heel - 8)], fill=255, width=calf_t)
+                fx = cx + sgn * int(leg_off * 0.96)
+                md.ellipse([(fx - 16, y_heel - 10), (fx + 16, y_heel + 2)], fill=255)
         else:
-            # Side view legs stacked
             thigh_t = max(20, int(round(8.2 * px_per_cm)))
             calf_t = max(15, int(round(5.6 * px_per_cm)))
-            cv2.line(mask, (cx, y_hp + 14), (cx + 4, y_kn), 255, thigh_t)
-            cv2.line(mask, (cx + 4, y_kn), (cx - 2, y_heel - 8), 255, calf_t)
-            cv2.ellipse(mask, (cx + 12, y_heel - 4), (24, 7), 0, 0, 360, 255, -1)
+            md.line([(cx, y_hp + 14), (cx + 4, y_kn)], fill=255, width=thigh_t)
+            md.line([(cx + 4, y_kn), (cx - 2, y_heel - 8)], fill=255, width=calf_t)
+            md.ellipse([(cx - 12, y_heel - 11), (cx + 36, y_heel + 3)], fill=255)
 
-        # Render athletic shaded body onto background
-        body_color = (165, 178, 196) if is_front else (152, 186, 178)
+        mask = np.asarray(mask_pil, dtype=np.uint8)
+        img = np.asarray(img_pil, dtype=np.uint8).copy()
+        body_color = (176, 188, 206) if is_front else (164, 194, 182)
         img[mask > 127] = body_color
-        # Subtle inner shading for realistic sharpness/Laplacian texture
-        edges = cv2.Canny(mask, 50, 150)
-        img[edges > 0] = (230, 238, 248)
+        # Crisp rim edge for high sharpness score
+        edge_pil = mask_pil.filter(ImageFilter.FIND_EDGES)
+        img[np.asarray(edge_pil) > 40] = (235, 242, 250)
 
-        # Build matching 33 MediaPipe Pose landmarks
         lms: List[LandmarkPoint] = []
         pts: Dict[int, tuple[float, float]] = {
             0: (cx if is_front else cx + head_rx * 0.7, head_cy),
@@ -227,8 +265,6 @@ def _generate_synthetic_demo_subject(
             31: (cx - hw * 0.46 if is_front else cx + 28, y_heel),
             32: (cx + hw * 0.46 if is_front else cx + 28, y_heel),
         }
-        from backend.modules.vision import LANDMARK_NAMES
-
         for idx in range(33):
             px, py = pts.get(idx, (float(cx), float(y_wa)))
             vis = 0.94 if idx in pts else 0.72
@@ -260,7 +296,6 @@ async def health() -> Dict[str, Any]:
         "status": "ok",
         "system": "FitForm",
         "model_loaded": vision_engine.model_available,
-        "model_path": str(vision_engine.model_path),
         "stereo_active": stereo_engine.valid,
         "has_anthropometry_report": store.latest_anthropometry is not None,
         "exercise_sessions_count": len(store.exercise_sessions),
@@ -269,7 +304,6 @@ async def health() -> Dict[str, Any]:
 
 @app.get("/api/architecture")
 async def architecture_blocks() -> Dict[str, Any]:
-    """Reference numeral block map directly matching Figure 1 (100-110)."""
     return {
         "figure": "Figure 1 - Overall FitForm System Arrangement",
         "blocks": [
@@ -289,8 +323,49 @@ async def architecture_blocks() -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
-# Part 1: Dual-View Anthropometry + Indices + IFIS (Blocks 104, 105, 106, 107)
+# Part 1: Dual-View Anthropometry + Indices + IFIS (Blocks 104-107)
 # ---------------------------------------------------------------------------
+@app.post("/api/anthropometry/analyze-extracted", response_model=AnthropometryResponse)
+async def analyze_anthropometry_extracted(
+    height_cm: float = Form(..., gt=80.0, lt=260.0),
+    weight_kg: float = Form(..., gt=20.0, lt=350.0),
+    sex: Literal["unspecified", "male", "female"] = Form("unspecified"),
+    front_landmarks_json: str = Form(...),
+    side_landmarks_json: str = Form(...),
+    front_image: UploadFile = File(...),
+    side_image: UploadFile = File(...),
+    front_mask: UploadFile = File(...),
+    side_mask: UploadFile = File(...),
+) -> AnthropometryResponse:
+    """Process client-extracted MediaPipe WebGL pose landmarks + silhouette masks (serverless-native!)."""
+    try:
+        front_rgb = decode_image_bytes(await front_image.read())
+        side_rgb = decode_image_bytes(await side_image.read())
+        fh, fw = front_rgb.shape[:2]
+        sh, sw = side_rgb.shape[:2]
+        f_mask = decode_mask_bytes(await front_mask.read(), (fw, fh))
+        s_mask = decode_mask_bytes(await side_mask.read(), (sw, sh))
+        f_lms = _parse_landmark_dicts(json.loads(front_landmarks_json), fw, fh) or []
+        s_lms = _parse_landmark_dicts(json.loads(side_landmarks_json), sw, sh) or []
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Invalid extracted payload: {exc}") from exc
+
+    if not f_lms or not s_lms:
+        raise HTTPException(status_code=422, detail="Full-body landmarks required for both front and side images.")
+
+    return _run_anthropometry_pipeline(
+        front_rgb=front_rgb,
+        side_rgb=side_rgb,
+        front_lms=f_lms,
+        side_lms=s_lms,
+        front_mask=f_mask,
+        side_mask=s_mask,
+        height_cm=height_cm,
+        weight_kg=weight_kg,
+        sex=sex,
+    )
+
+
 @app.post("/api/anthropometry/analyze", response_model=AnthropometryResponse)
 async def analyze_anthropometry(
     height_cm: float = Form(..., gt=80.0, lt=260.0),
@@ -299,24 +374,24 @@ async def analyze_anthropometry(
     front_image: UploadFile = File(...),
     side_image: UploadFile = File(...),
 ) -> AnthropometryResponse:
-    """Process full-body front (I_F) and side (I_S) images through Blocks 104 -> 107."""
+    """Process full-body front & side images via local Python MediaPipe (when installed)."""
     try:
-        front_bgr = decode_image_bytes(await front_image.read())
-        side_bgr = decode_image_bytes(await side_image.read())
+        front_rgb = decode_image_bytes(await front_image.read())
+        side_rgb = decode_image_bytes(await side_image.read())
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     try:
-        front_lms, front_mask = vision_engine.detect_pose_and_silhouette(front_bgr)
-        side_lms, side_mask = vision_engine.detect_pose_and_silhouette(side_bgr)
+        front_lms, front_mask = vision_engine.detect_pose_and_silhouette(front_rgb)
+        side_lms, side_mask = vision_engine.detect_pose_and_silhouette(side_rgb)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Vision pipeline error: {exc}") from exc
 
     return _run_anthropometry_pipeline(
-        front_bgr=front_bgr,
-        side_bgr=side_bgr,
+        front_rgb=front_rgb,
+        side_rgb=side_rgb,
         front_lms=front_lms,
         side_lms=side_lms,
         front_mask=front_mask,
@@ -334,7 +409,6 @@ async def analyze_anthropometry_demo(
     sex: Literal["unspecified", "male", "female"] = Form("male"),
     profile: Literal["athletic", "balanced", "high_uncertainty"] = Form("athletic"),
 ) -> AnthropometryResponse:
-    """Run full Block 105->107 math pipeline on a deterministic dual-view calibration subject."""
     if profile == "athletic":
         f_img, s_img, f_lms, s_lms, f_mask, s_mask = _generate_synthetic_demo_subject(
             height_cm=height_cm, weight_kg=weight_kg,
@@ -350,21 +424,26 @@ async def analyze_anthropometry_demo(
             hip_w_cm=37.5, hip_d_cm=25.5,
         )
     else:
-        # Simulate poor lighting, blur, and occluded heel visibility to demonstrate IFIS hesitation!
         f_img, s_img, f_lms, s_lms, f_mask, s_mask = _generate_synthetic_demo_subject(
             height_cm=height_cm, weight_kg=weight_kg,
             shoulder_w_cm=43.0, shoulder_d_cm=24.0,
             waist_w_cm=34.0, waist_d_cm=26.0,
             hip_w_cm=37.0, hip_d_cm=25.0,
         )
-        f_img = cv2.GaussianBlur((f_img * 0.35).astype(np.uint8), (21, 21), 0)
-        s_img = cv2.GaussianBlur((s_img * 0.35).astype(np.uint8), (21, 21), 0)
+        f_img = np.asarray(
+            Image.fromarray((f_img * 0.35).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=6)),
+            dtype=np.uint8,
+        )
+        s_img = np.asarray(
+            Image.fromarray((s_img * 0.35).astype(np.uint8)).filter(ImageFilter.GaussianBlur(radius=6)),
+            dtype=np.uint8,
+        )
         for lm in f_lms + s_lms:
             lm.visibility = 0.32 if lm.index in (27, 28, 29, 30, 31, 32) else 0.44
 
     return _run_anthropometry_pipeline(
-        front_bgr=f_img,
-        side_bgr=s_img,
+        front_rgb=f_img,
+        side_rgb=s_img,
         front_lms=f_lms,
         side_lms=s_lms,
         front_mask=f_mask,
@@ -376,8 +455,8 @@ async def analyze_anthropometry_demo(
 
 
 def _run_anthropometry_pipeline(
-    front_bgr: np.ndarray,
-    side_bgr: np.ndarray,
+    front_rgb: np.ndarray,
+    side_rgb: np.ndarray,
     front_lms: List[LandmarkPoint],
     side_lms: List[LandmarkPoint],
     front_mask: np.ndarray,
@@ -388,8 +467,8 @@ def _run_anthropometry_pipeline(
 ) -> AnthropometryResponse:
     alpha_f, alpha_s, q_front, q_side, measurements, ann_f, ann_s, sil_f, sil_s = (
         compute_dual_view_anthropometry(
-            front_bgr=front_bgr,
-            side_bgr=side_bgr,
+            front_bgr=front_rgb,
+            side_bgr=side_rgb,
             front_landmarks=front_lms,
             side_landmarks=side_lms,
             front_mask_raw=front_mask,
@@ -469,18 +548,13 @@ async def clear_stereo() -> StereoValidationResponse:
 
 @app.post("/api/stereo/demo-triangulate")
 async def demo_stereo_triangulate(exercise: ExerciseType = "squat", phase_t: float = 0.5) -> Dict[str, Any]:
-    """Project a ground-truth 3D animated human pose through the active stereo rig and triangulate it back."""
     if not stereo_engine.valid or stereo_engine.config is None:
         return {
             "active": False,
             "reason": "Stereo calibration is not active. Load a valid calibration file or sample rig first.",
         }
 
-    # Build a synthetic 3D skeleton centered at (0, 0, 200 cm) matching exercise phase
-    from backend.modules.vision import LANDMARK_NAMES
-
-    flex = 0.5 * (1.0 - math.cos(2.0 * math.pi * phase_t))  # 0..1 smooth cycle
-    # Right-handed camera-1 coords: +X right, +Y down, +Z forward (distance 200 cm)
+    flex = 0.5 * (1.0 - math.cos(2.0 * math.pi * phase_t))
     if exercise in ("squat", "lunge"):
         drop = 38.0 * flex
         knee_fwd = 26.0 * flex
@@ -522,7 +596,6 @@ async def demo_stereo_triangulate(exercise: ExerciseType = "squat", phase_t: flo
             30: (13.0, 72.0, 298.0),
         }
     else:
-        # Push-up / Bicep curl upper-body motion
         curl_rad = math.radians(15.0 + 135.0 * flex)
         pts3d = {
             0: (0.0, -76.0, 200.0),
@@ -544,10 +617,7 @@ async def demo_stereo_triangulate(exercise: ExerciseType = "squat", phase_t: flo
 
     idxs = sorted(pts3d.keys())
     arr3 = np.array([pts3d[i] for i in idxs], dtype=np.float64)
-    p1, _ = cv2.projectPoints(arr3, stereo_engine.rvec1, stereo_engine.tvec1, stereo_engine.K1, stereo_engine.D1)
-    p2, _ = cv2.projectPoints(arr3, stereo_engine.rvec2, stereo_engine.tvec2, stereo_engine.K2, stereo_engine.D2)
-    p1 = p1.reshape(-1, 2)
-    p2 = p2.reshape(-1, 2)
+    p1, p2 = stereo_engine.project_pair(arr3)
 
     fw, fh = stereo_engine.config.camera_front.width, stereo_engine.config.camera_front.height
     sw, sh = stereo_engine.config.camera_side.width, stereo_engine.config.camera_side.height
@@ -578,19 +648,49 @@ async def demo_stereo_triangulate(exercise: ExerciseType = "squat", phase_t: flo
 
 
 # ---------------------------------------------------------------------------
-# Part 2: Live Exercise Monitoring WebSocket + Session Logging (Block 108)
+# Part 2: Live Exercise Monitoring (WebSocket + HTTP Serverless Fallback)
 # ---------------------------------------------------------------------------
+class ExerciseStepPayload(BaseModel):
+    client_id: str
+    exercise: ExerciseType = "squat"
+    reset: bool = False
+    side_landmarks: Optional[List[Dict[str, Any]]] = None
+    front_landmarks: Optional[List[Dict[str, Any]]] = None
+    side_width: int = 640
+    side_height: int = 480
+    front_width: int = 640
+    front_height: int = 480
+    timestamp: Optional[float] = None
+
+
+@app.post("/api/exercise/step")
+async def exercise_http_step(payload: ExerciseStepPayload) -> Dict[str, Any]:
+    """HTTP fallback step endpoint for proxies or environments where WebSockets drop."""
+    analyzer = store.get_http_analyzer(payload.client_id, payload.exercise, reset=payload.reset)
+    side_lms = _parse_landmark_dicts(payload.side_landmarks, payload.side_width, payload.side_height)
+    front_lms = _parse_landmark_dicts(payload.front_landmarks, payload.front_width, payload.front_height)
+
+    stereo_3d = None
+    if stereo_engine.valid and side_lms and front_lms:
+        stereo_3d = stereo_engine.triangulate_landmarks(
+            front_landmarks=front_lms,
+            side_landmarks=side_lms,
+            front_size=(payload.front_width, payload.front_height),
+            side_size=(payload.side_width, payload.side_height),
+            exercise=analyzer.exercise,
+        )
+
+    res = analyzer.process_frame(
+        side_landmarks=side_lms,
+        front_landmarks=front_lms,
+        timestamp=payload.timestamp if payload.timestamp is not None else time.monotonic(),
+        stereo_3d=stereo_3d,
+    )
+    return res.model_dump()
+
+
 @app.websocket("/ws/exercise")
 async def websocket_exercise(ws: WebSocket) -> None:
-    """Real-time single-view or dual-view exercise monitoring stream over WebSocket.
-
-    Protocol (client -> server JSON):
-      {"type": "config", "exercise": "squat"|"pushup"|"bicep_curl"|"lunge"|"plank"}
-      {"type": "reset"}
-      {"type": "frame", "side_frame": "data:image/jpeg;base64,...", "front_frame": "..." (optional)}
-      {"type": "landmarks", "side_landmarks": [...], "front_landmarks": [...], "timestamp": 123.45}
-      {"type": "save_session"}
-    """
     await ws.accept()
     analyzer = ExerciseAnalyzer(exercise="squat")
     stereo_used_in_session = False
@@ -678,40 +778,12 @@ async def websocket_exercise(ws: WebSocket) -> None:
                 continue
 
             if mtype == "landmarks":
-                # Direct landmark stream (from 60 FPS client MediaPipe WebGL, simulator, or tests)
                 fw = int(msg.get("front_width", 640))
                 fh = int(msg.get("front_height", 480))
                 sw = int(msg.get("side_width", 640))
                 sh = int(msg.get("side_height", 480))
-
-                def _parse_lms(
-                    raw_list: Optional[List[Dict[str, Any]]], w: int, h: int
-                ) -> Optional[List[LandmarkPoint]]:
-                    if not raw_list:
-                        return None
-                    out: List[LandmarkPoint] = []
-                    for i, item in enumerate(raw_list):
-                        idx = int(item.get("index", i))
-                        x = float(item.get("x", 0.0))
-                        y = float(item.get("y", 0.0))
-                        px = float(item.get("px", x * w))
-                        py = float(item.get("py", y * h))
-                        out.append(
-                            LandmarkPoint(
-                                index=idx,
-                                name=str(item.get("name", f"lm_{idx}")),
-                                x=x,
-                                y=y,
-                                z=float(item.get("z", 0.0)),
-                                visibility=float(item.get("visibility", 0.9)),
-                                px=px,
-                                py=py,
-                            )
-                        )
-                    return out
-
-                side_lms = _parse_lms(msg.get("side_landmarks"), sw, sh)
-                front_lms = _parse_lms(msg.get("front_landmarks"), fw, fh)
+                side_lms = _parse_landmark_dicts(msg.get("side_landmarks"), sw, sh)
+                front_lms = _parse_landmark_dicts(msg.get("front_landmarks"), fw, fh)
                 ts = msg.get("timestamp")
                 stereo_3d = None
                 if stereo_engine.valid and side_lms and front_lms:

@@ -1,6 +1,6 @@
-"""Block 105: Dual-View Anthropometry Measurement Unit.
+"""Block 105: Dual-View Anthropometry Measurement Unit (Pure NumPy + Pillow).
 
-Implements Sections 9.2 and 9.3 of FitForm:
+Implements Sections 9.2 and 9.3 of FitForm with zero OpenCV/libGL native dependency:
 - Pixel-to-centimetre scale estimation from top-of-head to heel:
       alpha_F = H / (y_heel,F - y_top,F)
       alpha_S = H / (y_heel,S - y_top,S)
@@ -15,11 +15,12 @@ Implements Sections 9.2 and 9.3 of FitForm:
 from __future__ import annotations
 
 import base64
+import io
 import math
 from typing import Dict, List, Optional, Tuple
 
-import cv2
 import numpy as np
+from PIL import Image, ImageDraw, ImageFilter
 
 from backend.schemas import ImageQualityReport, LandmarkPoint, ScanlineMeasurement
 
@@ -63,23 +64,37 @@ def ramanujan_ellipse_circumference(a_cm: float, b_cm: float) -> float:
 
 
 def clean_silhouette_mask(mask: np.ndarray) -> np.ndarray:
-    """Keep largest foreground connected component and fill small interior holes."""
+    """Smooth mask edges via Pillow morphological close/open & remove isolated speckles."""
     binary = (mask > 127).astype(np.uint8) * 255
     if binary.sum() == 0:
         return binary
 
-    k_size = max(3, int(min(binary.shape[:2]) * 0.006) | 1)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k_size, k_size))
-    cleaned = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel)
-    cleaned = cv2.morphologyEx(cleaned, cv2.MORPH_OPEN, kernel)
+    pil_m = Image.fromarray(binary, mode="L")
+    # Morphological close (Max -> Min) then open (Min -> Max)
+    k = 3
+    pil_m = pil_m.filter(ImageFilter.MaxFilter(k)).filter(ImageFilter.MinFilter(k))
+    pil_m = pil_m.filter(ImageFilter.MinFilter(k)).filter(ImageFilter.MaxFilter(k))
+    cleaned = (np.asarray(pil_m, dtype=np.uint8) > 127).astype(np.uint8) * 255
+    return cleaned
 
-    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(cleaned, connectivity=8)
-    if num_labels <= 1:
-        return cleaned
 
-    largest_label = 1 + int(np.argmax(stats[1:, cv2.CC_STAT_AREA]))
-    result = np.where(labels == largest_label, 255, 0).astype(np.uint8)
-    return result
+def _laplacian_variance(image_rgb: np.ndarray) -> float:
+    """Fast pure-NumPy 3x3 discrete Laplacian variance for image sharpness."""
+    gray = (
+        0.299 * image_rgb[:, :, 0].astype(np.float64)
+        + 0.587 * image_rgb[:, :, 1].astype(np.float64)
+        + 0.114 * image_rgb[:, :, 2].astype(np.float64)
+    )
+    if gray.shape[0] < 3 or gray.shape[1] < 3:
+        return 0.0
+    lap = (
+        gray[:-2, 1:-1]
+        + gray[2:, 1:-1]
+        + gray[1:-1, :-2]
+        + gray[1:-1, 2:]
+        - 4.0 * gray[1:-1, 1:-1]
+    )
+    return float(np.var(lap))
 
 
 def _lm_by_idx(landmarks: List[LandmarkPoint]) -> Dict[int, LandmarkPoint]:
@@ -104,7 +119,6 @@ def _avg_visible_point(
 
 
 def _find_contiguous_runs(row_binary: np.ndarray) -> List[Tuple[int, int]]:
-    """Return list of (x_start, x_end) inclusive foreground segments on a 1D binary row."""
     idx = np.where(row_binary > 0)[0]
     if idx.size == 0:
         return []
@@ -119,16 +133,11 @@ def _pick_torso_run(
     min_x_clamp: Optional[float] = None,
     max_x_clamp: Optional[float] = None,
 ) -> Tuple[int, int, bool]:
-    """Select the foreground run corresponding to the torso around center_x.
-
-    Returns (x_start, x_end, arm_isolation_applied).
-    """
     runs = _find_contiguous_runs(row_binary)
     if not runs:
         return int(center_x), int(center_x), False
 
     arm_isolated = len(runs) > 1
-    # Prefer the run containing center_x; else the run nearest to center_x
     containing = [r for r in runs if r[0] <= center_x <= r[1]]
     if containing:
         x0, x1 = containing[0]
@@ -156,7 +165,6 @@ def _measure_band_span(
     min_x_clamp: Optional[float] = None,
     max_x_clamp: Optional[float] = None,
 ) -> Tuple[int, int, float, bool]:
-    """Measure median contiguous horizontal span across [y_center-half_band .. y_center+half_band]."""
     h, _ = mask.shape[:2]
     y0 = max(0, y_center - half_band)
     y1 = min(h - 1, y_center + half_band)
@@ -181,25 +189,22 @@ def _measure_band_span(
 
 def estimate_view_scale_and_quality(
     view: str,
-    image_bgr: np.ndarray,
+    image_rgb: np.ndarray,
     landmarks: List[LandmarkPoint],
     mask: np.ndarray,
     height_cm: float,
 ) -> Tuple[float, float, float, ImageQualityReport]:
     """Compute y_top, y_heel, alpha (cm/px), and vision quality metrics for one view."""
-    h, w = image_bgr.shape[:2]
+    h, w = image_rgb.shape[:2]
     lm_map = _lm_by_idx(landmarks)
     warnings: List[str] = []
 
-    # 1. Image clarity (Laplacian variance) & brightness
-    gray = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2GRAY)
-    lap_var = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+    lap_var = _laplacian_variance(image_rgb)
     blur_score = min(1.0, lap_var / 140.0)
     if blur_score < 0.35:
         warnings.append("Image appears soft or motion-blurred.")
 
-    mean_luma = float(np.mean(gray)) / 255.0
-    # Ideal brightness centered around [0.22, 0.82]
+    mean_luma = float(np.mean(image_rgb)) / 255.0
     if 0.22 <= mean_luma <= 0.82:
         brightness_score = 1.0
     elif mean_luma < 0.22:
@@ -209,7 +214,6 @@ def estimate_view_scale_and_quality(
         brightness_score = max(0.15, (1.0 - mean_luma) / 0.18)
         warnings.append("Image is overexposed / washed out.")
 
-    # 2. Silhouette coverage & boundary clipping
     fg_pixels = int(np.count_nonzero(mask))
     mask_coverage = fg_pixels / float(max(h * w, 1))
     clipped_edges: List[str] = []
@@ -229,7 +233,6 @@ def estimate_view_scale_and_quality(
     elif mask_coverage > 0.72:
         warnings.append("Subject fills too much of frame or background bled into mask.")
 
-    # 3. Key landmark visibility
     key_indices = [
         LM_NOSE,
         LM_LEFT_SHOULDER, LM_RIGHT_SHOULDER,
@@ -239,7 +242,6 @@ def estimate_view_scale_and_quality(
         LM_LEFT_HEEL, LM_RIGHT_HEEL,
     ]
     if view == "side":
-        # In side view, one side of the body faces the camera and is naturally more visible
         left_side = [lm_map[i].visibility for i in [11, 23, 25, 27, 29] if i in lm_map]
         right_side = [lm_map[i].visibility for i in [12, 24, 26, 28, 30] if i in lm_map]
         dominant = left_side if (sum(left_side) >= sum(right_side)) else right_side
@@ -252,7 +254,6 @@ def estimate_view_scale_and_quality(
     if landmark_visibility < 0.55:
         warnings.append("Key body landmarks have low detection visibility.")
 
-    # 4. Determine y_top (top of head) and y_heel (heel level)
     fg_ys = np.where(mask.any(axis=1))[0]
     if fg_ys.size < 20:
         raise ValueError(f"Could not extract full-body silhouette in {view} image.")
@@ -260,11 +261,10 @@ def estimate_view_scale_and_quality(
     mask_top_y = float(fg_ys[0])
     mask_bottom_y = float(fg_ys[-1])
 
-    # Refine y_top around head x-column if head landmarks exist
     head_pt = _avg_visible_point(lm_map, [LM_NOSE, LM_LEFT_EYE, LM_RIGHT_EYE, LM_LEFT_EAR, LM_RIGHT_EAR])
     y_top_px = mask_top_y
     if head_pt is not None:
-        hx, hy, hvis = head_pt
+        hx, hy, _ = head_pt
         band_half = max(12, int(w * 0.14))
         x_lo = max(0, int(hx) - band_half)
         x_hi = min(w, int(hx) + band_half)
@@ -272,11 +272,9 @@ def estimate_view_scale_and_quality(
         if head_ys.size > 0 and head_ys[0] <= hy:
             y_top_px = float(head_ys[0])
 
-    # Determine y_heel from heel landmarks validated against silhouette bottom
     heel_pts = [lm_map[i] for i in (LM_LEFT_HEEL, LM_RIGHT_HEEL) if i in lm_map and lm_map[i].visibility >= 0.40]
     if heel_pts:
         lm_heel_y = float(max(p.py for p in heel_pts))
-        # Blend lightly with mask bottom if close, else trust mask bottom if landmark drifted outside image
         if 0 <= lm_heel_y < h and abs(mask_bottom_y - lm_heel_y) <= 0.08 * h:
             y_heel_px = 0.55 * lm_heel_y + 0.45 * mask_bottom_y
         elif y_top_px + 40 < lm_heel_y < h:
@@ -293,7 +291,6 @@ def estimate_view_scale_and_quality(
 
     alpha_cm_per_px = height_cm / span_px
 
-    # Composite quality score in [0, 1]
     clip_penalty = 0.14 * len(clipped_edges)
     cov_score = 1.0 if 0.07 <= mask_coverage <= 0.58 else 0.55
     span_score = 1.0 if span_px >= 0.45 * h else max(0.30, span_px / (0.45 * h))
@@ -335,9 +332,7 @@ def _locate_anatomical_rows(
     y_heel: float,
     img_h: int,
     img_w: int,
-    view: str,
 ) -> Tuple[int, int, int, float, float]:
-    """Return (y_shoulder, y_waist_nom, y_hip, x_shoulder_mid, x_hip_mid)."""
     span = max(y_heel - y_top, 1.0)
     sh = _avg_visible_point(lm_map, [LM_LEFT_SHOULDER, LM_RIGHT_SHOULDER], min_vis=0.25)
     hp = _avg_visible_point(lm_map, [LM_LEFT_HIP, LM_RIGHT_HIP], min_vis=0.25)
@@ -346,7 +341,6 @@ def _locate_anatomical_rows(
         x_sh, y_sh = sh[0], sh[1]
         x_hp, y_hp = hp[0], hp[1]
     else:
-        # Proportional anthropometric fallback (Vitruvian ratios)
         x_sh = img_w * 0.5
         x_hp = img_w * 0.5
         y_sh = y_top + 0.185 * span
@@ -366,7 +360,6 @@ def _front_arm_clamp_bounds(
     y_sh: int,
     y_hp: int,
 ) -> Tuple[Optional[float], Optional[float]]:
-    """Compute anatomical horizontal clamp bounds on front view to exclude pressed arms."""
     if LM_LEFT_SHOULDER not in lm_map or LM_RIGHT_SHOULDER not in lm_map:
         return None, None
 
@@ -374,7 +367,6 @@ def _front_arm_clamp_bounds(
     sh_span = max(sh_xs[1] - sh_xs[0], 10.0)
 
     if region == "shoulder":
-        # Allow outer deltoids (~1.36x acromion-to-acromion span), preventing T-pose outstretched arms
         half_max = 0.72 * sh_span
         return x_center - half_max, x_center + half_max
 
@@ -384,7 +376,6 @@ def _front_arm_clamp_bounds(
     else:
         hp_span = 0.78 * sh_span
 
-    # Check if elbows/wrists hang down near waist/hip level
     arm_left_candidates = []
     arm_right_candidates = []
     for idx in (LM_LEFT_ELBOW, LM_RIGHT_ELBOW, LM_LEFT_WRIST, LM_RIGHT_WRIST):
@@ -397,12 +388,10 @@ def _front_arm_clamp_bounds(
                     arm_right_candidates.append(pt.px)
 
     if region == "waist":
-        # Anatomical waist half-width typically bounded by ~0.58 * shoulder_span or 0.95 * hip_span
         max_half = max(0.58 * sh_span, 0.92 * hp_span)
         lo = x_center - max_half
         hi = x_center + max_half
         if arm_left_candidates:
-            # Keep inward of inner arm centerline when arms sit alongside waist
             arm_x = max(arm_left_candidates)
             if arm_x < x_center - 0.28 * sh_span:
                 lo = max(lo, arm_x + 0.08 * sh_span)
@@ -413,7 +402,6 @@ def _front_arm_clamp_bounds(
         return lo, hi
 
     if region == "hip":
-        # Hip outer trochanter span is wider than hip joint landmarks (~1.85x hip joint span)
         max_half = max(0.68 * sh_span, 1.08 * hp_span)
         lo = x_center - max_half
         hi = x_center + max_half
@@ -430,19 +418,18 @@ def _front_arm_clamp_bounds(
     return None, None
 
 
-def _encode_png_b64(image_bgr: np.ndarray, max_dim: int = 900) -> str:
-    h, w = image_bgr.shape[:2]
-    if max(h, w) > max_dim:
-        scale = max_dim / float(max(h, w))
-        image_bgr = cv2.resize(image_bgr, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
-    ok, buf = cv2.imencode(".png", image_bgr)
-    if not ok:
-        return ""
-    return "data:image/png;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+def _encode_pil_png_b64(img: Image.Image, max_dim: int = 860) -> str:
+    w, h = img.size
+    if max(w, h) > max_dim:
+        sc = max_dim / float(max(w, h))
+        img = img.resize((int(w * sc), int(h * sc)), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
 
 
 def render_annotated_view(
-    image_bgr: np.ndarray,
+    image_rgb: np.ndarray,
     mask: np.ndarray,
     landmarks: List[LandmarkPoint],
     measurements: Dict[str, ScanlineMeasurement],
@@ -452,94 +439,78 @@ def render_annotated_view(
     height_cm: float,
     view: str,
 ) -> Tuple[str, str]:
-    """Render annotated measurement overlay and silhouette preview images as base64 PNGs."""
-    vis = image_bgr.copy()
-    h, w = vis.shape[:2]
+    """Render annotated measurement overlay & silhouette preview as base64 PNGs via Pillow."""
+    h, w = image_rgb.shape[:2]
+    # Translucent tint on foreground silhouette
+    tint_rgb = np.array([0, 240, 255] if view == "front" else [212, 255, 0], dtype=np.float32)
+    blended = image_rgb.astype(np.float32)
+    fg = mask > 127
+    blended[fg] = 0.84 * blended[fg] + 0.16 * tint_rgb
+    vis = Image.fromarray(np.clip(blended, 0, 255).astype(np.uint8), mode="RGB")
+    draw = ImageDraw.Draw(vis)
 
-    # 1. Soft translucent silhouette tint + bright contour outline
-    tint = np.zeros_like(vis)
-    tint[mask > 127] = (90, 210, 255) if view == "front" else (110, 240, 175)
-    vis = cv2.addWeighted(vis, 0.84, tint, 0.16, 0)
-
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-    cv2.drawContours(vis, contours, -1, (0, 229, 255) if view == "front" else (80, 255, 160), 2)
-
-    # 2. Draw pose skeleton softly
+    # Skeleton lines & nodes
     lm_map = _lm_by_idx(landmarks)
     for a, b in SKELETON_EDGES:
         if a in lm_map and b in lm_map and lm_map[a].visibility > 0.3 and lm_map[b].visibility > 0.3:
-            p1 = (int(lm_map[a].px), int(lm_map[a].py))
-            p2 = (int(lm_map[b].px), int(lm_map[b].py))
-            cv2.line(vis, p1, p2, (190, 200, 215), 2, cv2.LINE_AA)
+            draw.line([(lm_map[a].px, lm_map[a].py), (lm_map[b].px, lm_map[b].py)], fill=(200, 210, 225), width=2)
     for lm in landmarks:
         if lm.visibility > 0.35:
-            cv2.circle(vis, (int(lm.px), int(lm.py)), 3, (255, 255, 255), -1, cv2.LINE_AA)
+            r = 3
+            draw.ellipse([(lm.px - r, lm.py - r), (lm.px + r, lm.py + r)], fill=(255, 255, 255))
 
-    # 3. Draw vertical height calibration bracket (y_top to y_heel)
+    # Height calibration bracket
     bx = max(18, int(w * 0.06))
     yt_i = int(np.clip(y_top, 0, h - 1))
     yh_i = int(np.clip(y_heel, 0, h - 1))
-    cv2.line(vis, (bx, yt_i), (bx, yh_i), (240, 240, 255), 2, cv2.LINE_AA)
-    cv2.line(vis, (bx - 8, yt_i), (bx + 18, yt_i), (240, 240, 255), 2, cv2.LINE_AA)
-    cv2.line(vis, (bx - 8, yh_i), (bx + 18, yh_i), (240, 240, 255), 2, cv2.LINE_AA)
+    draw.line([(bx, yt_i), (bx, yh_i)], fill=(245, 245, 255), width=2)
+    draw.line([(bx - 8, yt_i), (bx + 16, yt_i)], fill=(245, 245, 255), width=2)
+    draw.line([(bx - 8, yh_i), (bx + 16, yh_i)], fill=(245, 245, 255), width=2)
 
-    # 4. Draw anatomical scanlines (Shoulder=Cyan, Waist=Amber, Hip=Coral)
     colors = {
-        "shoulder": (255, 229, 0),   # BGR cyan
-        "waist": (0, 179, 255),      # BGR amber
-        "hip": (109, 77, 255),       # BGR crimson-coral
+        "shoulder": (0, 240, 255),
+        "waist": (212, 255, 0),
+        "hip": (255, 46, 85),
     }
-    font = cv2.FONT_HERSHEY_SIMPLEX
-    scale_txt = max(0.45, min(0.75, w / 950.0))
 
     for region in ("shoulder", "waist", "hip"):
         m = measurements[region]
         col = colors[region]
         if view == "front":
-            y_px = m.front_y_px
-            xs, xe = m.front_x_start, m.front_x_end
-            val_cm = m.front_width_cm
+            y_px, xs, xe, val_cm = m.front_y_px, m.front_x_start, m.front_x_end, m.front_width_cm
             tag = f"{region.upper()} W: {val_cm:.1f} cm"
         else:
-            y_px = m.side_y_px
-            xs, xe = m.side_x_start, m.side_x_end
-            val_cm = m.side_depth_cm
+            y_px, xs, xe, val_cm = m.side_y_px, m.side_x_start, m.side_x_end, m.side_depth_cm
             tag = f"{region.upper()} D: {val_cm:.1f} cm"
 
-        # Dashed full-width reference guide
         for gx in range(0, w, 14):
-            cv2.line(vis, (gx, y_px), (min(w - 1, gx + 6), y_px), col, 1, cv2.LINE_AA)
-        # Solid caliper span
-        cv2.line(vis, (xs, y_px), (xe, y_px), col, 4, cv2.LINE_AA)
-        cv2.circle(vis, (xs, y_px), 5, col, -1, cv2.LINE_AA)
-        cv2.circle(vis, (xe, y_px), 5, col, -1, cv2.LINE_AA)
+            draw.line([(gx, y_px), (min(w - 1, gx + 6), y_px)], fill=col, width=1)
+        draw.line([(xs, y_px), (xe, y_px)], fill=col, width=4)
+        for ex in (xs, xe):
+            draw.ellipse([(ex - 5, y_px - 5), (ex + 5, y_px + 5)], fill=col)
 
-        # Label pill
-        (tw, th), _ = cv2.getTextSize(tag, font, scale_txt, 2)
-        tx = int(np.clip(xs, 12, max(12, w - tw - 16)))
-        ty = max(th + 10, y_px - 10)
-        cv2.rectangle(vis, (tx - 5, ty - th - 5), (tx + tw + 5, ty + 4), (15, 18, 26), -1)
-        cv2.rectangle(vis, (tx - 5, ty - th - 5), (tx + tw + 5, ty + 4), col, 1)
-        cv2.putText(vis, tag, (tx, ty), font, scale_txt, col, 2, cv2.LINE_AA)
+        tx = int(np.clip(xs, 12, max(12, w - 150)))
+        ty = max(36, y_px - 22)
+        draw.rectangle([(tx - 4, ty - 2), (tx + len(tag) * 7 + 8, ty + 15)], fill=(10, 12, 18), outline=col)
+        draw.text((tx + 2, ty + 1), tag, fill=col)
 
-    # Top header banner
-    banner = f"{view.upper()} VIEW | H={height_cm:.1f}cm | alpha={alpha_cm_per_px:.4f} cm/px"
-    cv2.rectangle(vis, (0, 0), (w, 34), (12, 15, 22), -1)
-    cv2.putText(vis, banner, (12, 23), font, 0.56, (235, 240, 250), 1, cv2.LINE_AA)
+    draw.rectangle([(0, 0), (w, 28)], fill=(8, 10, 16))
+    draw.text((10, 8), f"{view.upper()} VIEW | H={height_cm:.1f}cm | alpha={alpha_cm_per_px:.4f} cm/px", fill=(240, 244, 250))
 
     # Silhouette mask preview
-    sil = np.zeros((h, w, 3), dtype=np.uint8)
-    sil[:, :] = (16, 20, 28)
-    sil[mask > 127] = (230, 242, 255) if view == "front" else (210, 255, 232)
+    sil_arr = np.full((h, w, 3), (12, 14, 20), dtype=np.uint8)
+    sil_arr[fg] = (232, 245, 255) if view == "front" else (238, 255, 205)
+    sil_img = Image.fromarray(sil_arr, mode="RGB")
+    sdraw = ImageDraw.Draw(sil_img)
     for region in ("shoulder", "waist", "hip"):
         m = measurements[region]
         col = colors[region]
         y_px = m.front_y_px if view == "front" else m.side_y_px
         xs = m.front_x_start if view == "front" else m.side_x_start
         xe = m.front_x_end if view == "front" else m.side_x_end
-        cv2.line(sil, (xs, y_px), (xe, y_px), col, 4)
+        sdraw.line([(xs, y_px), (xe, y_px)], fill=col, width=4)
 
-    return _encode_png_b64(vis), _encode_png_b64(sil)
+    return _encode_pil_png_b64(vis), _encode_pil_png_b64(sil_img)
 
 
 def compute_dual_view_anthropometry(
@@ -562,7 +533,11 @@ def compute_dual_view_anthropometry(
     Optional[str],
     Optional[str],
 ]:
-    """Execute full Block 105 dual-view elliptical anthropometry pipeline."""
+    """Execute full Block 105 dual-view elliptical anthropometry pipeline.
+
+    Note: front_bgr / side_bgr parameter names are kept for API compatibility; arrays
+    are treated cleanly as RGB uint8 (HxWx3).
+    """
     if height_cm < 80.0 or height_cm > 260.0:
         raise ValueError("Height must be between 80 cm and 260 cm.")
 
@@ -582,13 +557,12 @@ def compute_dual_view_anthropometry(
     lm_s = _lm_by_idx(side_landmarks)
 
     y_sh_f, y_wa_f_nom, y_hp_f, x_sh_f, x_hp_f = _locate_anatomical_rows(
-        lm_f, y_top_f, y_heel_f, fh, fw, "front"
+        lm_f, y_top_f, y_heel_f, fh, fw
     )
     y_sh_s, y_wa_s_nom, y_hp_s, x_sh_s, x_hp_s = _locate_anatomical_rows(
-        lm_s, y_top_s, y_heel_s, sh_h, sh_w, "side"
+        lm_s, y_top_s, y_heel_s, sh_h, sh_w
     )
 
-    # Search narrowest torso waist scanline within natural waist band [0.52..0.72] of torso height
     torso_h_f = max(y_hp_f - y_sh_f, 10)
     waist_band_start = int(np.clip(y_sh_f + 0.52 * torso_h_f, y_sh_f + 2, y_hp_f - 2))
     waist_band_end = int(np.clip(y_sh_f + 0.72 * torso_h_f, waist_band_start, y_hp_f - 1))
@@ -608,7 +582,6 @@ def compute_dual_view_anthropometry(
     waist_frac = (best_waist_y_f - y_sh_f) / float(torso_h_f)
     best_waist_y_s = int(np.clip(round(y_sh_s + waist_frac * (y_hp_s - y_sh_s)), y_sh_s + 2, y_hp_s - 2))
 
-    # Measure all three anatomical regions: shoulder, waist, hip
     region_rows = {
         "shoulder": (y_sh_f, y_sh_s, x_sh_f, x_sh_s),
         "waist": (
@@ -628,7 +601,6 @@ def compute_dual_view_anthropometry(
         )
         s_xs, s_xe, s_d_px, _ = _measure_band_span(side_mask, ys, xcs, half_band=2)
 
-        # Guard against degenerate zero-width scanline on bad images
         if f_w_px < 4.0:
             f_w_px = max(12.0, 0.14 * (y_heel_f - y_top_f))
             f_xs, f_xe = int(xcf - f_w_px / 2), int(xcf + f_w_px / 2)

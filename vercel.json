@@ -4,6 +4,7 @@
   "functions": {
     "main.py": {
       "maxDuration": 300,
+      "includeFiles": "{frontend/**,models/**}",
       "excludeFiles": "{tests/**,.venv/**,.git/**,__pycache__/**,.pytest_cache/**}"
     }
   }

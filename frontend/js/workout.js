@@ -41,11 +41,13 @@ const state = {
   useServerFallback: false,
   visionDelegate: "GPU",
 
-  // Streams & WS
+  // Streams & WS / HTTP fallback
+  clientId: `cli_${Math.random().toString(16).slice(2, 10)}`,
   streamSide: null,
   streamFront: null,
   ws: null,
   wsInFlight: false,
+  httpResetNext: false,
   lastWsSentMs: 0,
   lastVideoTimeSide: -1,
   lastVideoTimeFront: -1,
@@ -335,6 +337,33 @@ function setEnginePill(text, isLive) {
 // ---------------------------------------------------------------------------
 const offscreen = document.createElement("canvas");
 
+async function dispatchLandmarks(payload) {
+  if (state.ws?.readyState === 1) {
+    state.wsInFlight = true;
+    state.ws.send(JSON.stringify({ type: "landmarks", ...payload }));
+    return;
+  }
+  // Seamless HTTP fallback if WebSocket is blocked or reconnecting
+  state.wsInFlight = true;
+  try {
+    const res = await fetch("/api/exercise/step", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        client_id: state.clientId,
+        exercise: state.exercise,
+        reset: state.httpResetNext,
+        ...payload,
+      }),
+    });
+    state.httpResetNext = false;
+    if (res.ok) applyBackendAnalysis(await res.json());
+  } catch {
+    /* ignore transient network hiccup */
+  } finally {
+    state.wsInFlight = false;
+  }
+}
 function renderLoop() {
   if (!state.running) return;
 
@@ -355,16 +384,14 @@ function renderLoop() {
     state.latestSideLms = simLms;
     drawSimCanvas(sideCanvas, simLms);
 
-    if (!state.wsInFlight && now - state.lastWsSentMs >= 65 && state.ws?.readyState === 1) {
-      state.wsInFlight = true;
+    if (!state.wsInFlight && now - state.lastWsSentMs >= 65) {
       state.lastWsSentMs = now;
-      state.ws.send(JSON.stringify({
-        type: "landmarks",
+      dispatchLandmarks({
         side_landmarks: simLms,
         side_width: 640,
         side_height: 480,
         timestamp: now / 1000.0,
-      }));
+      });
     }
   } else if (!state.useServerFallback && state.landmarkerSide && sideVideo.readyState >= 2 && sideVideo.videoWidth > 0) {
     // 60 FPS LOCAL WEBGL DETECTION ON REAL LAPTOP CAMERA!
@@ -390,12 +417,10 @@ function renderLoop() {
     // Draw crystal-clear glowing 60 FPS skeleton + joint angle arc directly on live video!
     drawVideoOverlay(sideCanvas, sideVideo, state.latestSideLms, state.mirrored, true);
 
-    // Stream lightweight JSON landmarks to Python Block 108 backend at ~25 Hz
-    if (!state.wsInFlight && now - state.lastWsSentMs >= 40 && state.ws?.readyState === 1) {
-      state.wsInFlight = true;
+    // Stream lightweight JSON landmarks to Python Block 108 backend (WS or HTTP fallback)
+    if (!state.wsInFlight && now - state.lastWsSentMs >= 45) {
       state.lastWsSentMs = now;
-      state.ws.send(JSON.stringify({
-        type: "landmarks",
+      dispatchLandmarks({
         side_landmarks: state.latestSideLms,
         front_landmarks: state.sourceMode === "dual_cam" ? state.latestFrontLms : null,
         side_width: sideVideo.videoWidth,
@@ -403,7 +428,7 @@ function renderLoop() {
         front_width: frontVideo.videoWidth || 640,
         front_height: frontVideo.videoHeight || 480,
         timestamp: now / 1000.0,
-      }));
+      });
     }
   } else if (state.useServerFallback && sideVideo.readyState >= 2 && sideVideo.videoWidth > 0) {
     // Seamless Python server-side JPEG inference fallback
@@ -898,6 +923,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.getElementById("btnReset")?.addEventListener("click", () => {
     updateExerciseUI();
+    state.httpResetNext = true;
     if (state.ws?.readyState === 1) state.ws.send(JSON.stringify({ type: "reset" }));
     showToast("Counter reset.");
   });
@@ -912,9 +938,29 @@ document.addEventListener("DOMContentLoaded", () => {
     updateSourceUI();
   });
 
-  document.getElementById("btnSaveWorkout")?.addEventListener("click", () => {
+  document.getElementById("btnSaveWorkout")?.addEventListener("click", async () => {
     if (state.ws?.readyState === 1) {
       state.ws.send(JSON.stringify({ type: "save_session" }));
+    } else if (state.latestAnalysis) {
+      const r = state.latestAnalysis;
+      const summary = {
+        session_id: `EX-${Math.random().toString(16).slice(2, 10).toUpperCase()}`,
+        timestamp: new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC",
+        exercise: r.exercise,
+        mode: r.mode,
+        rep_count: r.is_plank ? null : r.rep_count,
+        hold_duration_sec: r.hold_duration_sec,
+        best_hold_sec: r.best_hold_sec,
+        stereo_3d_used: Boolean(r.stereo_3d?.active),
+        notes: r.feedback || [],
+      };
+      persistSessionLocal(summary);
+      await fetch("/api/exercise/sessions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(summary),
+      }).catch(() => {});
+      showToast(`Saved ${r.exercise.replace("_", " ")} session to Combined Report.`);
     } else {
       showToast("Start a workout session first before saving to report.");
     }

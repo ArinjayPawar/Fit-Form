@@ -1,6 +1,89 @@
-/* FitForm Dual-View Body Scan & IFIS Page */
+/* FitForm Dual-View Body Scan & IFIS Page (Serverless-Native MediaPipe WebGL + Python Blocks 105-107) */
 
 import { escapeHtml, showToast } from "/static/js/common.js";
+import { FilesetResolver, PoseLandmarker } from "/static/vendor/mediapipe/vision_bundle.mjs";
+
+let segLandmarker = null;
+async function getImageSegLandmarker() {
+  if (segLandmarker) return segLandmarker;
+  const fileset = await FilesetResolver.forVisionTasks("/static/vendor/mediapipe/wasm");
+  try {
+    segLandmarker = await PoseLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: "/models/pose_landmarker_full.task", delegate: "GPU" },
+      runningMode: "IMAGE",
+      numPoses: 1,
+      minPoseDetectionConfidence: 0.35,
+      minPosePresenceConfidence: 0.35,
+      outputSegmentationMasks: true,
+    });
+  } catch {
+    segLandmarker = await PoseLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: "/models/pose_landmarker_full.task", delegate: "CPU" },
+      runningMode: "IMAGE",
+      numPoses: 1,
+      minPoseDetectionConfidence: 0.35,
+      minPosePresenceConfidence: 0.35,
+      outputSegmentationMasks: true,
+    });
+  }
+  return segLandmarker;
+}
+
+async function extractPoseAndMaskClient(file) {
+  const detector = await getImageSegLandmarker();
+  const bmp = await createImageBitmap(file);
+  const w = bmp.width;
+  const h = bmp.height;
+  const canvas = document.createElement("canvas");
+  canvas.width = w;
+  canvas.height = h;
+  canvas.getContext("2d").drawImage(bmp, 0, 0, w, h);
+  bmp.close?.();
+
+  const res = detector.detect(canvas);
+  if (!res.poseLandmarks?.length) {
+    throw new Error("No full-body pose detected in image. Ensure clear lighting and head-to-heel visibility.");
+  }
+
+  const lms = res.poseLandmarks[0].map((lm, index) => ({
+    index,
+    x: lm.x,
+    y: lm.y,
+    z: lm.z || 0,
+    visibility: lm.visibility ?? 0.9,
+    px: lm.x * w,
+    py: lm.y * h,
+  }));
+
+  // Render binary silhouette mask PNG (M_F or M_S)
+  const mCanvas = document.createElement("canvas");
+  if (res.segmentationMasks?.length) {
+    const mask = res.segmentationMasks[0];
+    const mw = mask.width;
+    const mh = mask.height;
+    mCanvas.width = mw;
+    mCanvas.height = mh;
+    const mCtx = mCanvas.getContext("2d");
+    const imgData = mCtx.createImageData(mw, mh);
+    const floats = mask.getAsFloat32Array();
+    for (let i = 0; i < floats.length; i++) {
+      const v = floats[i] >= 0.45 ? 255 : 0;
+      const p = i * 4;
+      imgData.data[p] = v;
+      imgData.data[p + 1] = v;
+      imgData.data[p + 2] = v;
+      imgData.data[p + 3] = 255;
+    }
+    mCtx.putImageData(imgData, 0, 0);
+    mask.close?.();
+  } else {
+    mCanvas.width = w;
+    mCanvas.height = h;
+  }
+
+  const maskBlob = await new Promise((resolve) => mCanvas.toBlob(resolve, "image/png"));
+  return { landmarks: lms, maskFile: new File([maskBlob], "mask.png", { type: "image/png" }) };
+}
 
 const state = {
   frontFile: null,
@@ -160,13 +243,39 @@ async function runRealScan(e) {
       compressImageForUpload(state.frontFile),
       compressImageForUpload(state.sideFile),
     ]);
-    const fd = new FormData();
-    fd.append("height_cm", document.getElementById("inHeight").value);
-    fd.append("weight_kg", document.getElementById("inWeight").value);
-    fd.append("sex", document.getElementById("inSex").value);
-    fd.append("front_image", frontReady);
-    fd.append("side_image", sideReady);
-    const res = await fetch("/api/anthropometry/analyze", { method: "POST", body: fd });
+
+    let res;
+    try {
+      btn.textContent = "Extracting Landmarks & Silhouettes (WebGL)...";
+      const frontExt = await extractPoseAndMaskClient(frontReady);
+      const sideExt = await extractPoseAndMaskClient(sideReady);
+      btn.textContent = "Computing Ellipses & IFIS...";
+
+      const fd = new FormData();
+      fd.append("height_cm", document.getElementById("inHeight").value);
+      fd.append("weight_kg", document.getElementById("inWeight").value);
+      fd.append("sex", document.getElementById("inSex").value);
+      fd.append("front_landmarks_json", JSON.stringify(frontExt.landmarks));
+      fd.append("side_landmarks_json", JSON.stringify(sideExt.landmarks));
+      fd.append("front_image", frontReady);
+      fd.append("side_image", sideReady);
+      fd.append("front_mask", frontExt.maskFile);
+      fd.append("side_mask", sideExt.maskFile);
+      res = await fetch("/api/anthropometry/analyze-extracted", { method: "POST", body: fd });
+    } catch (clientErr) {
+      // If browser WebGL extraction fails (e.g., unsupported GPU), try direct Python MediaPipe endpoint
+      if (String(clientErr.message || "").includes("No full-body pose detected")) {
+        throw clientErr;
+      }
+      const fd = new FormData();
+      fd.append("height_cm", document.getElementById("inHeight").value);
+      fd.append("weight_kg", document.getElementById("inWeight").value);
+      fd.append("sex", document.getElementById("inSex").value);
+      fd.append("front_image", frontReady);
+      fd.append("side_image", sideReady);
+      res = await fetch("/api/anthropometry/analyze", { method: "POST", body: fd });
+    }
+
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Body scan failed.");
     persistScanLocal(data);
