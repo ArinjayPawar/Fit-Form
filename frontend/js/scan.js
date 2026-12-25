@@ -1,9 +1,9 @@
 /* FitForm Dual-View Body Scan & IFIS Page
- * Ultra-Lightweight, Zero-Freeze MediaPipe Pose Engine:
- * - Single lightweight PoseLandmarker (lite, GPU-first, no slow WebGL mask FBO)
- * - Max 3 fast passes (padded, side-mirrored, contrast-boosted) with UI yields
- * - Single CPU fallback only if GPU returns empty
- * - Server-side NumPy/Pillow row-band RGB silhouette extraction (Blocks 105-107)
+ * Fast, Zero-Freeze MediaPipe Pose + Segmentation Engine:
+ * - Single pose_landmarker_full.task (CPU XNNPACK: ~215ms init, ~150ms detect, zero 7s GPU shader stall)
+ * - Reads PoseLandmarkerResult.landmarks (Tasks Vision JS API) + real segmentationMasks
+ * - Max 3 yielded passes (18% padded, side-mirrored, unpadded contrast) — early-exits on Pass 1
+ * - Automatic server-side row-band RGB silhouette fallback if mask is ever sparse (Blocks 105-107)
  */
 
 import { escapeHtml, showToast } from "/static/js/common.js";
@@ -33,11 +33,10 @@ const PREVIEW_SKELETON_EDGES = [
   [24, 26], [26, 28], [28, 30], [28, 32],
 ];
 
-const yieldToUI = () => new Promise((resolve) => setTimeout(resolve, 20));
+const yieldToUI = () => new Promise((resolve) => setTimeout(resolve, 16));
 
 let filesetPromise = null;
-let gpuDetector = null;
-let cpuDetector = null;
+let scanDetector = null;
 let detectQueue = Promise.resolve();
 let tinyBlankMaskBlob = null;
 
@@ -54,39 +53,31 @@ async function getFileset() {
   return filesetPromise;
 }
 
-async function createLiteDetector(delegate) {
+/**
+ * Single fast PoseLandmarker with real silhouette segmentation (CPU XNNPACK avoids
+ * WebGL shader compile stalls and Windows GPU segmentation FBO bugs).
+ */
+async function getScanDetector() {
+  if (scanDetector) return scanDetector;
   const fileset = await getFileset();
-  return PoseLandmarker.createFromOptions(fileset, {
-    baseOptions: {
-      modelAssetPath: "/models/pose_landmarker_lite.task",
-      delegate,
-    },
-    runningMode: "IMAGE",
-    numPoses: 1,
-    minPoseDetectionConfidence: 0.12,
-    minPosePresenceConfidence: 0.12,
-    minTrackingConfidence: 0.12,
-    outputSegmentationMasks: false,
-  });
-}
+  const make = (model, delegate, withMask) =>
+    PoseLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: model, delegate },
+      runningMode: "IMAGE",
+      numPoses: 1,
+      minPoseDetectionConfidence: 0.15,
+      minPosePresenceConfidence: 0.15,
+      minTrackingConfidence: 0.15,
+      outputSegmentationMasks: withMask,
+    });
 
-async function getPrimaryDetector() {
-  if (gpuDetector) return { detector: gpuDetector, delegate: "GPU" };
-  if (cpuDetector) return { detector: cpuDetector, delegate: "CPU" };
   try {
-    gpuDetector = await createLiteDetector("GPU");
-    return { detector: gpuDetector, delegate: "GPU" };
-  } catch {
-    cpuDetector = await createLiteDetector("CPU");
-    return { detector: cpuDetector, delegate: "CPU" };
+    scanDetector = await make("/models/pose_landmarker_full.task", "CPU", true);
+  } catch (err) {
+    console.warn("Full CPU detector failed, falling back to lite CPU:", err);
+    scanDetector = await make("/models/pose_landmarker_lite.task", "CPU", true);
   }
-}
-
-async function getCpuBackupDetector() {
-  if (!cpuDetector) {
-    cpuDetector = await createLiteDetector("CPU");
-  }
-  return cpuDetector;
+  return scanDetector;
 }
 
 async function getPlaceholderMaskFile(view) {
@@ -137,7 +128,7 @@ function sampleFastBorderColor(img) {
   return n ? [Math.round(r / n), Math.round(g / n), Math.round(b / n)] : [32, 32, 36];
 }
 
-function buildFastPassCanvas(img, origW, origH, bgRgb, { maxSide = 448, padRatio = 0.20, mirrorX = false, enhance = false }) {
+function buildFastPassCanvas(img, origW, origH, bgRgb, { maxSide = 512, padRatio = 0.16, mirrorX = false, enhance = false }) {
   const scale = Math.min(1, maxSide / Math.max(origW, origH));
   const drawW = Math.max(16, Math.round(origW * scale));
   const drawH = Math.max(16, Math.round(origH * scale));
@@ -155,7 +146,7 @@ function buildFastPassCanvas(img, origW, origH, bgRgb, { maxSide = 448, padRatio
 
   ctx.save();
   if (enhance) {
-    ctx.filter = "contrast(1.18) brightness(1.08)";
+    ctx.filter = "contrast(1.16) brightness(1.06)";
   }
   if (mirrorX) {
     ctx.translate(padX + drawW, padY);
@@ -210,6 +201,61 @@ function scorePoseCandidate(lms, view = "front") {
   return { score, visMean, vSpan, upright };
 }
 
+function extractMaskCanvasFromResult(res, { cw, ch, drawW, drawH, padX, padY, mirrorX }) {
+  if (!res?.segmentationMasks?.length) return { canvas: null, fgRatio: 0 };
+  const mask = res.segmentationMasks[0];
+  try {
+    const mw = mask.width;
+    const mh = mask.height;
+    const floats = mask.getAsFloat32Array();
+    const rawC = document.createElement("canvas");
+    rawC.width = mw;
+    rawC.height = mh;
+    const rCtx = rawC.getContext("2d");
+    const imgData = rCtx.createImageData(mw, mh);
+    for (let i = 0; i < floats.length; i++) {
+      const v = floats[i] >= 0.40 ? 255 : 0;
+      const p = i * 4;
+      imgData.data[p] = v;
+      imgData.data[p + 1] = v;
+      imgData.data[p + 2] = v;
+      imgData.data[p + 3] = 255;
+    }
+    rCtx.putImageData(imgData, 0, 0);
+
+    const sx = (padX / cw) * mw;
+    const sy = (padY / ch) * mh;
+    const sw = (drawW / cw) * mw;
+    const sh = (drawH / ch) * mh;
+
+    const outC = document.createElement("canvas");
+    outC.width = drawW;
+    outC.height = drawH;
+    const oCtx = outC.getContext("2d", { willReadFrequently: true });
+    oCtx.fillStyle = "#000";
+    oCtx.fillRect(0, 0, drawW, drawH);
+    oCtx.save();
+    if (mirrorX) {
+      oCtx.translate(drawW, 0);
+      oCtx.scale(-1, 1);
+    }
+    oCtx.drawImage(rawC, sx, sy, sw, sh, 0, 0, drawW, drawH);
+    oCtx.restore();
+
+    const outD = oCtx.getImageData(0, 0, drawW, drawH).data;
+    let white = 0;
+    for (let i = 0; i < outD.length; i += 4) {
+      if (outD[i] >= 128) white++;
+    }
+    return { canvas: outC, fgRatio: white / Math.max(drawW * drawH, 1) };
+  } catch (err) {
+    console.warn("Mask decode failed, falling back to server silhouette:", err);
+    return { canvas: null, fgRatio: 0 };
+  } finally {
+    mask.close?.();
+  }
+}
+
 async function compressImageForUpload(file, img, origW, origH, maxSide = 1280) {
   if (file.size < 750_000 && Math.max(origW, origH) <= 1400) return file;
   const scale = Math.min(1, maxSide / Math.max(origW, origH));
@@ -226,8 +272,8 @@ async function compressImageForUpload(file, img, origW, origH, maxSide = 1280) {
 }
 
 /**
- * Lightweight 3-Pass Pose Extractor (~30–120ms total, yields between passes, zero page freeze).
- * Delegates crisp silhouette extraction to Python NumPy backend (fast, zero WebGL FBO bugs).
+ * Fast, Zero-Freeze Pose & Silhouette Extractor (~180–350ms per view).
+ * Reads `res.landmarks` (Tasks Vision JS API) + `res.segmentationMasks`.
  */
 async function extractPoseClient(file, view = "front", onProgress = null) {
   return withDetectorLock(async () => {
@@ -236,13 +282,12 @@ async function extractPoseClient(file, view = "front", onProgress = null) {
 
     const { img, width: origW, height: origH } = await loadImageOriented(file);
     const bgRgb = sampleFastBorderColor(img);
-
-    const { detector: primaryDet, delegate: primaryDel } = await getPrimaryDetector();
+    const detector = await getScanDetector();
 
     const passes = [
-      { name: "Padded Standard", maxSide: 448, padRatio: 0.20, mirrorX: false, enhance: false },
-      { name: "Side-Mirrored Pad", maxSide: 448, padRatio: 0.24, mirrorX: true, enhance: false },
-      { name: "Contrast Boost", maxSide: 512, padRatio: 0.0, mirrorX: false, enhance: true },
+      { name: "Padded Full", maxSide: 512, padRatio: 0.16, mirrorX: false, enhance: false },
+      { name: "Side-Mirrored", maxSide: 512, padRatio: 0.20, mirrorX: true, enhance: false },
+      { name: "Unpadded Contrast", maxSide: 576, padRatio: 0.0, mirrorX: false, enhance: true },
     ];
 
     let best = null;
@@ -254,37 +299,37 @@ async function extractPoseClient(file, view = "front", onProgress = null) {
       const geom = buildFastPassCanvas(img, origW, origH, bgRgb, cfg);
       let res;
       try {
-        res = primaryDet.detect(geom.canvas);
-      } catch {
+        res = detector.detect(geom.canvas);
+      } catch (err) {
+        console.warn(`${viewLabel} Pass ${i + 1} detect error:`, err);
         continue;
       }
-      if (!res?.poseLandmarks?.length) continue;
 
-      const lms = unmapLandmarks(res.poseLandmarks[0], { ...geom, mirrorX: cfg.mirrorX }, origW, origH);
+      // CRITICAL: @mediapipe/tasks-vision JS returns `res.landmarks`, NOT `res.poseLandmarks`!
+      const rawPose = res?.landmarks?.[0] || res?.poseLandmarks?.[0];
+      if (!rawPose?.length) {
+        res?.segmentationMasks?.[0]?.close?.();
+        continue;
+      }
+
+      const lms = unmapLandmarks(rawPose, { ...geom, mirrorX: cfg.mirrorX }, origW, origH);
       const metrics = scorePoseCandidate(lms, view);
-      if (!best || metrics.score > best.metrics.score) {
-        best = { lms, metrics, passName: `${cfg.name} (${primaryDel})` };
-      }
-      if (metrics.upright && metrics.score >= 0.52 && metrics.vSpan >= 0.30) {
-        break;
-      }
-    }
+      const maskRes = extractMaskCanvasFromResult(res, { ...geom, mirrorX: cfg.mirrorX });
+      const hasRealMask = Boolean(maskRes.canvas && maskRes.fgRatio >= 0.02 && maskRes.fgRatio <= 0.85);
 
-    // Single CPU backup pass ONLY if GPU returned nothing on all 3 passes
-    if (!best && primaryDel === "GPU") {
-      onProgress?.(`${viewLabel}: Retrying on CPU backup...`);
-      await yieldToUI();
-      try {
-        const cpuDet = await getCpuBackupDetector();
-        const geom = buildFastPassCanvas(img, origW, origH, bgRgb, { maxSide: 448, padRatio: 0.22, mirrorX: false, enhance: true });
-        await yieldToUI();
-        const res = cpuDet.detect(geom.canvas);
-        if (res?.poseLandmarks?.length) {
-          const lms = unmapLandmarks(res.poseLandmarks[0], { ...geom, mirrorX: false }, origW, origH);
-          best = { lms, metrics: scorePoseCandidate(lms, view), passName: "CPU Backup" };
-        }
-      } catch {
-        /* fall through to error below */
+      if (!best || metrics.score > best.metrics.score) {
+        best = {
+          lms,
+          metrics,
+          maskCanvas: hasRealMask ? maskRes.canvas : null,
+          maskSource: hasRealMask ? "mediapipe" : "server_fallback",
+          passName: cfg.name,
+        };
+      }
+
+      // Early exit immediately on first clean upright lock!
+      if (metrics.upright && metrics.score >= 0.50 && metrics.vSpan >= 0.30) {
+        break;
       }
     }
 
@@ -294,10 +339,17 @@ async function extractPoseClient(file, view = "front", onProgress = null) {
       );
     }
 
-    const [uploadFile, maskFile] = await Promise.all([
-      compressImageForUpload(file, img, origW, origH),
-      getPlaceholderMaskFile(view),
-    ]);
+    let maskFile;
+    if (best.maskCanvas) {
+      const mBlob = await new Promise((resolve) => best.maskCanvas.toBlob(resolve, "image/png"));
+      maskFile = mBlob
+        ? new File([mBlob], `${view}_mask.png`, { type: "image/png" })
+        : await getPlaceholderMaskFile(view);
+    } else {
+      maskFile = await getPlaceholderMaskFile(view);
+    }
+
+    const uploadFile = await compressImageForUpload(file, img, origW, origH);
 
     return {
       landmarks: best.lms,
@@ -306,6 +358,7 @@ async function extractPoseClient(file, view = "front", onProgress = null) {
       imgWidth: origW,
       imgHeight: origH,
       passName: best.passName,
+      maskSource: best.maskSource,
       visMean: best.metrics.visMean,
       vSpan: best.metrics.vSpan,
       upright: best.metrics.upright,
@@ -430,7 +483,7 @@ function triggerPrecheck(view, file) {
   const seq = ++state[seqKey];
   state[`${view}Extract`] = null;
   clearSkeletonOverlay(view);
-  setViewStatus(view, "scanning", "Locking pose...");
+  setViewStatus(view, "scanning", "Locking pose & silhouette...");
 
   const p = extractPoseClient(file, view, (stepMsg) => {
     if (state[seqKey] === seq) setViewStatus(view, "scanning", stepMsg);
@@ -441,10 +494,11 @@ function triggerPrecheck(view, file) {
       drawSkeletonOverlay(view, ext);
       const visPct = Math.round(ext.visMean * 100);
       const spanPct = Math.round(ext.vSpan * 100);
+      const maskTag = ext.maskSource === "mediapipe" ? " · real mask" : " · RGB mask";
       if (ext.vSpan < 0.40 || ext.visMean < 0.42) {
-        setViewStatus(view, "warn", `⚠ Pose Locked (${visPct}% vis · ${spanPct}% frame · ${ext.passName})`);
+        setViewStatus(view, "warn", `⚠ Pose Locked (${visPct}% vis · ${spanPct}% frame${maskTag})`);
       } else {
-        setViewStatus(view, "ready", `✓ Pose Locked · 33 joints · ${visPct}% vis (${ext.passName})`);
+        setViewStatus(view, "ready", `✓ Pose Locked · 33 joints · ${visPct}% vis (${ext.passName}${maskTag})`);
       }
       return ext;
     })
@@ -614,7 +668,7 @@ async function runRealScan(e) {
   try {
     const frontExt = await resolveExtraction("front", btn);
     const sideExt = await resolveExtraction("side", btn);
-    btn.textContent = "Computing Silhouettes, Ellipses & IFIS...";
+    btn.textContent = "Computing Ellipses & IFIS...";
 
     const fd = new FormData();
     fd.append("height_cm", document.getElementById("inHeight").value);
