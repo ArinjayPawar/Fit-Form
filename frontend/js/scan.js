@@ -33,7 +33,8 @@ const PREVIEW_SKELETON_EDGES = [
   [24, 26], [26, 28], [28, 30], [28, 32],
 ];
 
-const yieldToUI = () => new Promise((resolve) => setTimeout(resolve, 16));
+const yieldToUI = (ms = 45) =>
+  new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve, ms)));
 
 let filesetPromise = null;
 let scanDetector = null;
@@ -107,6 +108,39 @@ function loadImageOriented(file) {
     };
     img.src = url;
   });
+}
+
+/**
+ * Downscale huge smartphone photos (12MP-48MP) ONCE off-main-thread via createImageBitmap
+ * so photo uploads are just as fast & lightweight as webcam snaps (~90KB, <=960px).
+ */
+async function normalizeUploadedFile(file, maxSide = 960) {
+  if (!file) return file;
+  if (file.size <= 260_000) return file;
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: "from-image" });
+    try {
+      if (Math.max(bmp.width, bmp.height) <= maxSide && file.size <= 450_000) {
+        return file;
+      }
+      const scale = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+      const w = Math.max(16, Math.round(bmp.width * scale));
+      const h = Math.max(16, Math.round(bmp.height * scale));
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      c.getContext("2d").drawImage(bmp, 0, 0, w, h);
+      await yieldToUI(20);
+      const blob = await new Promise((resolve) => c.toBlob(resolve, "image/jpeg", 0.89));
+      if (!blob) return file;
+      const cleanName = (file.name || "scan.jpg").replace(/\.[^.]+$/, "") + ".jpg";
+      return new File([blob], cleanName, { type: "image/jpeg" });
+    } finally {
+      bmp.close?.();
+    }
+  } catch {
+    return file;
+  }
 }
 
 function sampleFastBorderColor(img) {
@@ -214,7 +248,7 @@ function extractMaskCanvasFromResult(res, { cw, ch, drawW, drawH, padX, padY, mi
     const rCtx = rawC.getContext("2d");
     const imgData = rCtx.createImageData(mw, mh);
     for (let i = 0; i < floats.length; i++) {
-      const v = floats[i] >= 0.40 ? 255 : 0;
+      const v = floats[i] >= 0.55 ? 255 : 0;
       const p = i * 4;
       imgData.data[p] = v;
       imgData.data[p + 1] = v;
@@ -278,23 +312,25 @@ async function compressImageForUpload(file, img, origW, origH, maxSide = 1280) {
 async function extractPoseClient(file, view = "front", onProgress = null) {
   return withDetectorLock(async () => {
     const viewLabel = view === "front" ? "Front View" : "Side View";
-    await yieldToUI();
+    await yieldToUI(60);
 
     const { img, width: origW, height: origH } = await loadImageOriented(file);
     const bgRgb = sampleFastBorderColor(img);
+    await yieldToUI(40);
     const detector = await getScanDetector();
+    await yieldToUI(40);
 
     const passes = [
-      { name: "Padded Full", maxSide: 512, padRatio: 0.16, mirrorX: false, enhance: false },
-      { name: "Side-Mirrored", maxSide: 512, padRatio: 0.20, mirrorX: true, enhance: false },
-      { name: "Unpadded Contrast", maxSide: 576, padRatio: 0.0, mirrorX: false, enhance: true },
+      { name: "Padded Full", maxSide: 360, padRatio: 0.14, mirrorX: false, enhance: false },
+      { name: "Side-Mirrored", maxSide: 360, padRatio: 0.18, mirrorX: true, enhance: false },
+      { name: "Unpadded Contrast", maxSide: 420, padRatio: 0.0, mirrorX: false, enhance: true },
     ];
 
     let best = null;
     for (let i = 0; i < passes.length; i++) {
       const cfg = passes[i];
       onProgress?.(`${viewLabel}: Pass ${i + 1}/3 (${cfg.name})...`);
-      await yieldToUI();
+      await yieldToUI(50);
 
       const geom = buildFastPassCanvas(img, origW, origH, bgRgb, cfg);
       let res;
@@ -327,8 +363,8 @@ async function extractPoseClient(file, view = "front", onProgress = null) {
         };
       }
 
-      // Early exit immediately on first clean upright lock!
-      if (metrics.upright && metrics.score >= 0.50 && metrics.vSpan >= 0.30) {
+      // Early exit immediately on first valid upright lock!
+      if (metrics.upright && metrics.vSpan >= 0.25 && metrics.visMean >= 0.30) {
         break;
       }
     }
@@ -339,6 +375,7 @@ async function extractPoseClient(file, view = "front", onProgress = null) {
       );
     }
 
+    await yieldToUI(30);
     let maskFile;
     if (best.maskCanvas) {
       const mBlob = await new Promise((resolve) => best.maskCanvas.toBlob(resolve, "image/png"));
@@ -349,7 +386,7 @@ async function extractPoseClient(file, view = "front", onProgress = null) {
       maskFile = await getPlaceholderMaskFile(view);
     }
 
-    const uploadFile = await compressImageForUpload(file, img, origW, origH);
+    const uploadFile = await compressImageForUpload(file, img, origW, origH, 960);
 
     return {
       landmarks: best.lms,
@@ -524,9 +561,16 @@ function setupCaptureBay(view) {
   const btnSnap = document.getElementById(`btnSnap${cap}`);
   const cd = document.getElementById(`cd${cap}`);
 
-  function setFile(file) {
-    if (!file) return;
+  async function setFile(rawFile, fromPicker = false) {
+    if (!rawFile) return;
     stopCam(view);
+    clearSkeletonOverlay(view);
+    setViewStatus(view, "scanning", "Preparing image...");
+
+    // Let OS file dialog close and Chrome paint before decoding high-res smartphone photos
+    await yieldToUI(fromPicker ? 140 : 30);
+    const file = await normalizeUploadedFile(rawFile, 960);
+
     if (view === "front") state.frontFile = file;
     else state.sideFile = file;
 
@@ -538,22 +582,24 @@ function setupCaptureBay(view) {
     ph.classList.add("hidden");
     guide?.classList.add("hidden");
 
+    await yieldToUI(40);
     triggerPrecheck(view, file);
   }
 
   drop.addEventListener("click", (e) => {
     if (e.target.closest("button") || state[`${view}Stream`]) return;
+    fileIn.value = "";
     fileIn.click();
   });
   fileIn.addEventListener("change", () => {
-    if (fileIn.files?.[0]) setFile(fileIn.files[0]);
+    if (fileIn.files?.[0]) setFile(fileIn.files[0], true);
   });
   drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("dragover"); });
   drop.addEventListener("dragleave", () => drop.classList.remove("dragover"));
   drop.addEventListener("drop", (e) => {
     e.preventDefault();
     drop.classList.remove("dragover");
-    if (e.dataTransfer?.files?.[0]) setFile(e.dataTransfer.files[0]);
+    if (e.dataTransfer?.files?.[0]) setFile(e.dataTransfer.files[0], true);
   });
 
   btnCam.addEventListener("click", async () => {

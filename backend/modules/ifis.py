@@ -161,17 +161,17 @@ def evaluate_ifis(
     f_whr = _trapezoid_membership(whr, 0.62, 0.70, whr_opt_hi, whr_risk_hi)
     mu_whr, nu_whr, pi_whr = _build_ifn(f_whr, epistemic_hesitation=img_hesitation)
 
-    # WHtR: optimal 0.40 - 0.50, risk climbs above 0.50..0.64
-    f_whtr = _trapezoid_membership(whtr, 0.33, 0.41, 0.495, 0.64)
+    # WHtR: optimal 0.40 - 0.505, risk climbs above 0.505..0.64
+    f_whtr = _trapezoid_membership(whtr, 0.33, 0.41, 0.505, 0.64)
     mu_whtr, nu_whtr, pi_whtr = _build_ifn(f_whtr, epistemic_hesitation=img_hesitation)
 
-    # ABSI: lower is generally lower central-shape risk (<=0.078 optimal, fades to 0.090)
-    f_absi = _left_shoulder_membership(absi, 0.077, 0.090)
+    # ABSI: Krakauer & Krakauer (2012) adult population mean ~0.0808; <=0.0795 favorable, fades to 0.092
+    f_absi = _left_shoulder_membership(absi, 0.0795, 0.092)
     mu_absi, nu_absi, pi_absi = _build_ifn(f_absi, epistemic_hesitation=img_hesitation)
 
-    # V-Taper (shoulder_C / waist_C): higher taper indicates athletic shoulder-to-waist proportion
-    vt_low = 1.06 if sex == "female" else 1.12
-    vt_high = 1.32 if sex == "female" else 1.42
+    # V-Taper (shoulder_C / waist_C): healthy balanced >=1.20, athletic >=1.36 (male) / >=1.28 (female)
+    vt_low = 1.00 if sex == "female" else 1.05
+    vt_high = 1.28 if sex == "female" else 1.36
     f_vtaper = _right_shoulder_membership(vtaper, vt_low, vt_high)
     mu_vt, nu_vt, pi_vt = _build_ifn(f_vtaper, epistemic_hesitation=img_hesitation)
 

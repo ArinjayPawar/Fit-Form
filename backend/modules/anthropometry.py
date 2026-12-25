@@ -504,6 +504,31 @@ def _locate_anatomical_rows(
     return y_sh_i, y_waist_i, y_hp_i, x_sh, x_hp
 
 
+def _interp_arm_center_x(
+    lm_map: Dict[int, LandmarkPoint],
+    sh_i: int,
+    el_i: int,
+    wr_i: int,
+    y_row: float,
+) -> Optional[float]:
+    """Interpolate arm centerline X along Shoulder -> Elbow -> Wrist at scanline y_row."""
+    if sh_i not in lm_map or el_i not in lm_map:
+        return None
+    sh = lm_map[sh_i]
+    el = lm_map[el_i]
+    if min(sh.visibility, el.visibility) < 0.25:
+        return None
+    if sh.py <= y_row <= el.py and abs(el.py - sh.py) > 2.0:
+        t = (y_row - sh.py) / (el.py - sh.py)
+        return sh.px + t * (el.px - sh.px)
+    if wr_i in lm_map:
+        wr = lm_map[wr_i]
+        if wr.visibility >= 0.25 and el.py <= y_row <= wr.py + 16.0 and abs(wr.py - el.py) > 2.0:
+            t = min(1.05, (y_row - el.py) / (wr.py - el.py))
+            return el.px + t * (wr.px - el.px)
+    return None
+
+
 def _front_arm_clamp_bounds(
     lm_map: Dict[int, LandmarkPoint],
     y_row: int,
@@ -511,6 +536,7 @@ def _front_arm_clamp_bounds(
     x_center: float,
     y_sh: int,
     y_hp: int,
+    mask_row_runs: int = 1,
 ) -> Tuple[Optional[float], Optional[float]]:
     if LM_LEFT_SHOULDER not in lm_map or LM_RIGHT_SHOULDER not in lm_map:
         return None, None
@@ -526,45 +552,51 @@ def _front_arm_clamp_bounds(
         hp_xs = sorted([lm_map[LM_LEFT_HIP].px, lm_map[LM_RIGHT_HIP].px])
         hp_span = max(hp_xs[1] - hp_xs[0], 10.0)
     else:
-        hp_span = 0.78 * sh_span
+        hp_span = 0.74 * sh_span
 
-    arm_left_candidates = []
-    arm_right_candidates = []
-    for idx in (LM_LEFT_ELBOW, LM_RIGHT_ELBOW, LM_LEFT_WRIST, LM_RIGHT_WRIST):
-        if idx in lm_map and lm_map[idx].visibility >= 0.35:
-            pt = lm_map[idx]
-            if abs(pt.py - y_row) <= max(25.0, 0.32 * (y_hp - y_sh)):
-                if pt.px < x_center:
-                    arm_left_candidates.append(pt.px)
-                else:
-                    arm_right_candidates.append(pt.px)
+    # Interpolate exact left/right arm centerlines at y_row
+    arm_candidates = [
+        _interp_arm_center_x(lm_map, LM_LEFT_SHOULDER, LM_LEFT_ELBOW, LM_LEFT_WRIST, float(y_row)),
+        _interp_arm_center_x(lm_map, LM_RIGHT_SHOULDER, LM_RIGHT_ELBOW, LM_RIGHT_WRIST, float(y_row)),
+    ]
+    arm_left = [ax for ax in arm_candidates if ax is not None and ax < x_center]
+    arm_right = [ax for ax in arm_candidates if ax is not None and ax > x_center]
+
+    # When arms are pressed against the torso (single merged contour run), slice inward
+    # past the anatomical arm radius (~0.175*sh_span at waist, ~0.155*sh_span at hip).
+    # When arms are already separated in A-pose (runs >= 2), keep gentle fallback margin.
+    merged_arms = mask_row_runs <= 1
 
     if region == "waist":
-        max_half = max(0.58 * sh_span, 0.92 * hp_span)
+        max_half = max(0.54 * sh_span, 0.90 * hp_span)
+        min_half = 0.52 * hp_span
         lo = x_center - max_half
         hi = x_center + max_half
-        if arm_left_candidates:
-            arm_x = max(arm_left_candidates)
-            if arm_x < x_center - 0.28 * sh_span:
-                lo = max(lo, arm_x + 0.08 * sh_span)
-        if arm_right_candidates:
-            arm_x = min(arm_right_candidates)
-            if arm_x > x_center + 0.28 * sh_span:
-                hi = min(hi, arm_x - 0.08 * sh_span)
+        arm_radius = (0.175 if merged_arms else 0.08) * sh_span
+        if arm_left:
+            arm_x = max(arm_left)
+            if arm_x < x_center - 0.25 * sh_span:
+                lo = max(lo, min(x_center - min_half, arm_x + arm_radius))
+        if arm_right:
+            arm_x = min(arm_right)
+            if arm_x > x_center + 0.25 * sh_span:
+                hi = min(hi, max(x_center + min_half, arm_x - arm_radius))
         return lo, hi
 
     if region == "hip":
-        max_half = max(0.68 * sh_span, 1.08 * hp_span)
+        max_half = max(0.62 * sh_span, 1.04 * hp_span)
+        min_half = 0.58 * hp_span
         lo = x_center - max_half
         hi = x_center + max_half
-        if arm_left_candidates:
-            arm_x = max(arm_left_candidates)
-            if arm_x < x_center - 0.38 * sh_span:
-                lo = max(lo, arm_x + 0.06 * sh_span)
-        if arm_right_candidates:
-            arm_x = min(arm_right_candidates)
-            if arm_x > x_center + 0.38 * sh_span:
-                hi = min(hi, arm_x - 0.06 * sh_span)
+        arm_radius = (0.155 if merged_arms else 0.06) * sh_span
+        if arm_left:
+            arm_x = max(arm_left)
+            if arm_x < x_center - 0.30 * sh_span:
+                lo = max(lo, min(x_center - min_half, arm_x + arm_radius))
+        if arm_right:
+            arm_x = min(arm_right)
+            if arm_x > x_center + 0.30 * sh_span:
+                hi = min(hi, max(x_center + min_half, arm_x - arm_radius))
         return lo, hi
 
     return None, None
@@ -674,6 +706,7 @@ def compute_dual_view_anthropometry(
     side_mask_raw: np.ndarray,
     height_cm: float,
     render_images: bool = True,
+    weight_kg: Optional[float] = None,
 ) -> Tuple[
     float,
     float,
@@ -733,8 +766,8 @@ def compute_dual_view_anthropometry(
     )
 
     torso_h_f = max(y_hp_f - y_sh_f, 10)
-    waist_band_start = int(np.clip(y_sh_f + 0.52 * torso_h_f, y_sh_f + 2, y_hp_f - 2))
-    waist_band_end = int(np.clip(y_sh_f + 0.72 * torso_h_f, waist_band_start, y_hp_f - 1))
+    waist_band_start = int(np.clip(y_sh_f + 0.56 * torso_h_f, y_sh_f + 2, y_hp_f - 2))
+    waist_band_end = int(np.clip(y_sh_f + 0.75 * torso_h_f, waist_band_start, y_hp_f - 1))
 
     best_waist_y_f = y_wa_f_nom
     best_waist_w = float("inf")
@@ -742,7 +775,8 @@ def compute_dual_view_anthropometry(
     for y_try in range(waist_band_start, waist_band_end + 1, step):
         frac = (y_try - y_sh_f) / float(torso_h_f)
         xc_try = x_sh_f + frac * (x_hp_f - x_sh_f)
-        lo_c, hi_c = _front_arm_clamp_bounds(lm_f, y_try, "waist", xc_try, y_sh_f, y_hp_f)
+        n_runs = len(_find_contiguous_runs(front_mask[y_try]))
+        lo_c, hi_c = _front_arm_clamp_bounds(lm_f, y_try, "waist", xc_try, y_sh_f, y_hp_f, mask_row_runs=n_runs)
         _, _, w_try, _ = _measure_band_span(front_mask, y_try, xc_try, half_band=1, min_x_clamp=lo_c, max_x_clamp=hi_c)
         if 8.0 < w_try < best_waist_w:
             best_waist_w = w_try
@@ -751,24 +785,77 @@ def compute_dual_view_anthropometry(
     waist_frac = (best_waist_y_f - y_sh_f) / float(torso_h_f)
     best_waist_y_s = int(np.clip(round(y_sh_s + waist_frac * (y_hp_s - y_sh_s)), y_sh_s + 2, y_hp_s - 2))
 
+    # Estimate oblique side-view angle cos(phi) from side vs front shoulder/hip joint separation
+    cos_sh = 0.0
+    cos_hp = 0.0
+    if (
+        LM_LEFT_SHOULDER in lm_f and LM_RIGHT_SHOULDER in lm_f
+        and LM_LEFT_SHOULDER in lm_s and LM_RIGHT_SHOULDER in lm_s
+    ):
+        sh_f_cm = abs(lm_f[LM_LEFT_SHOULDER].px - lm_f[LM_RIGHT_SHOULDER].px) * alpha_f
+        sh_s_cm = abs(lm_s[LM_LEFT_SHOULDER].px - lm_s[LM_RIGHT_SHOULDER].px) * alpha_s
+        if sh_f_cm > 10.0:
+            cos_sh = min(0.45, max(0.0, sh_s_cm / sh_f_cm))
+    if (
+        LM_LEFT_HIP in lm_f and LM_RIGHT_HIP in lm_f
+        and LM_LEFT_HIP in lm_s and LM_RIGHT_HIP in lm_s
+    ):
+        hp_f_cm = abs(lm_f[LM_LEFT_HIP].px - lm_f[LM_RIGHT_HIP].px) * alpha_f
+        hp_s_cm = abs(lm_s[LM_LEFT_HIP].px - lm_s[LM_RIGHT_HIP].px) * alpha_s
+        if hp_f_cm > 6.0:
+            cos_hp = min(0.45, max(0.0, hp_s_cm / hp_f_cm))
+
+    if max(cos_sh, cos_hp) > 0.34:
+        q_side.warnings.append(
+            "Side profile appears slightly angled (<70°); turn strictly 90° sideways for sharpest depth precision."
+        )
+
+    bmi_est = (weight_kg / ((height_cm / 100.0) ** 2)) if (weight_kg and weight_kg > 20.0) else 24.0
+    # Anatomical upper bound on sagittal depth / coronal width (ANSUR-II cross-section envelope)
+    max_waist_ba = min(0.86, max(0.74, 0.74 + 0.014 * max(0.0, bmi_est - 25.0)))
+    max_hip_ba = min(0.84, max(0.73, 0.73 + 0.012 * max(0.0, bmi_est - 25.0)))
+
     region_rows = {
-        "shoulder": (y_sh_f, y_sh_s, x_sh_f, x_sh_s),
+        "shoulder": (y_sh_f, y_sh_s, x_sh_f, x_sh_s, cos_sh, None),
         "waist": (
             best_waist_y_f,
             best_waist_y_s,
             x_sh_f + waist_frac * (x_hp_f - x_sh_f),
             x_sh_s + waist_frac * (x_hp_s - x_sh_s),
+            0.5 * (cos_sh + cos_hp),
+            max_waist_ba,
         ),
-        "hip": (y_hp_f, y_hp_s, x_hp_f, x_hp_s),
+        "hip": (y_hp_f, y_hp_s, x_hp_f, x_hp_s, cos_hp, max_hip_ba),
     }
 
     measurements: Dict[str, ScanlineMeasurement] = {}
-    for region, (yf, ys, xcf, xcs) in region_rows.items():
-        lo_c, hi_c = _front_arm_clamp_bounds(lm_f, yf, region, xcf, y_sh_f, y_hp_f)
+    drape_flagged = False
+    for region, (yf, ys, xcf, xcs, cos_phi, max_ba) in region_rows.items():
+        n_runs_f = len(_find_contiguous_runs(front_mask[yf]))
+        lo_c, hi_c = _front_arm_clamp_bounds(lm_f, yf, region, xcf, y_sh_f, y_hp_f, mask_row_runs=n_runs_f)
         f_xs, f_xe, f_w_px, arm_iso = _measure_band_span(
             front_mask, yf, xcf, half_band=2, min_x_clamp=lo_c, max_x_clamp=hi_c
         )
-        s_xs, s_xe, s_d_px, _ = _measure_band_span(side_mask, ys, xcs, half_band=2)
+
+        # In side view, use trimmed 25th-percentile span over a tight local band at waist/hip
+        # so untucked shirt hem flares do not artificially spike torso depth.
+        if region in ("waist", "hip"):
+            y_lo = max(0, ys - (4 if region == "waist" else 2))
+            y_hi = min(sh_h - 1, ys + (6 if region == "waist" else 10))
+            band_samples = []
+            for yb in range(y_lo, y_hi + 1):
+                bxs, bxe, _ = _pick_torso_run(side_mask[yb], xcs)
+                bw = float(bxe - bxs)
+                if bw > 4.0:
+                    band_samples.append((bw, bxs, bxe))
+            if band_samples:
+                band_samples.sort(key=lambda t: t[0])
+                pick = band_samples[int(len(band_samples) * 0.25)]
+                s_d_px, s_xs, s_xe = pick[0], pick[1], pick[2]
+            else:
+                s_xs, s_xe, s_d_px, _ = _measure_band_span(side_mask, ys, xcs, half_band=2)
+        else:
+            s_xs, s_xe, s_d_px, _ = _measure_band_span(side_mask, ys, xcs, half_band=2)
 
         if f_w_px < 4.0:
             f_w_px = max(12.0, 0.14 * (y_heel_f - y_top_f))
@@ -781,6 +868,23 @@ def compute_dual_view_anthropometry(
 
         front_width_cm = alpha_f * f_w_px
         side_depth_cm = alpha_s * s_d_px
+
+        # Exact oblique ellipse de-projection when side pose is slightly angled (cos_phi > 0.14)
+        if cos_phi > 0.14 and side_depth_cm < front_width_cm:
+            sin2 = max(0.65, 1.0 - cos_phi * cos_phi)
+            disc = side_depth_cm * side_depth_cm - (front_width_cm * cos_phi) ** 2
+            if disc > (0.60 * side_depth_cm) ** 2:
+                side_depth_cm = math.sqrt(disc / sin2)
+
+        # Loose clothing / shirt-drape guard on sagittal depth
+        if max_ba is not None and side_depth_cm > max_ba * front_width_cm:
+            side_depth_cm = max_ba * front_width_cm
+            s_d_px = side_depth_cm / max(alpha_s, 1e-6)
+            mid_s = 0.5 * (s_xs + s_xe)
+            s_xs = int(round(mid_s - 0.5 * s_d_px))
+            s_xe = int(round(mid_s + 0.5 * s_d_px))
+            drape_flagged = True
+
         a_k = 0.5 * front_width_cm
         b_k = 0.5 * side_depth_cm
         circ_cm = ramanujan_ellipse_circumference(a_k, b_k)
@@ -803,6 +907,11 @@ def compute_dual_view_anthropometry(
             circumference_in=round(circ_cm / 2.54, 2),
             aspect_ratio_b_over_a=round(b_k / max(a_k, 1e-6), 3),
             arm_isolation_applied=arm_iso,
+        )
+
+    if drape_flagged:
+        q_side.warnings.append(
+            "Loose shirt drape or shadow bleed detected in side profile; depth stabilized — wear fitted/tucked attire for peak accuracy."
         )
 
     ann_f = ann_s = sil_f = sil_s = None

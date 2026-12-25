@@ -292,7 +292,7 @@ class PoseVisionEngine:
         return unmapped, mask_u8, score
 
     def detect_pose_and_silhouette(
-        self, image_rgb: np.ndarray, mask_threshold: float = 0.36
+        self, image_rgb: np.ndarray, mask_threshold: float = 0.55
     ) -> Tuple[List[LandmarkPoint], np.ndarray]:
         """Multi-pass pose & silhouette extraction resilient to tight framing, side profiles & lighting."""
         passes = [

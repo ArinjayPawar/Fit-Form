@@ -496,6 +496,7 @@ def _run_anthropometry_pipeline(
             side_mask_raw=side_mask,
             height_cm=height_cm,
             render_images=True,
+            weight_kg=weight_kg,
         )
     )
 
