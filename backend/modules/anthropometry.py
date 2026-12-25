@@ -283,27 +283,48 @@ def _synthesize_pose_guided_mask(
     corridor = np.asarray(corridor_pil, dtype=np.uint8) > 127
     core = np.asarray(core_pil, dtype=np.uint8) > 127
 
-    # Background color estimation from image borders outside the subject corridor
+    # Row-band local background color estimation (handles wall vs floor lighting gradients)
+    bx = max(4, int(w * 0.10))
+    img_f = image_rgb.astype(np.float32)
+    left_strip = img_f[:, :bx, :]
+    right_strip = img_f[:, w - bx :, :]
+    left_out = ~corridor[:, :bx]
+    right_out = ~corridor[:, w - bx :]
+
+    n_bands = 16
+    band_edges = np.linspace(0, h, n_bands + 1, dtype=int)
+    bg_rows = np.zeros((h, 3), dtype=np.float32)
+    thresh_rows = np.full(h, 28.0, dtype=np.float32)
+
+    # Global fallback border median
     border_mask = np.zeros((h, w), dtype=bool)
-    bx = max(4, int(w * 0.08))
-    by = max(4, int(h * 0.05))
     border_mask[:, :bx] = True
     border_mask[:, w - bx :] = True
-    border_mask[:by, :] = True
-    bg_samples = image_rgb[border_mask & (~corridor)].astype(np.float32)
-    if bg_samples.shape[0] < 32:
-        bg_samples = image_rgb[border_mask].astype(np.float32)
+    border_mask[: max(4, int(h * 0.05)), :] = True
+    global_bg = img_f[border_mask & (~corridor)]
+    if global_bg.shape[0] < 32:
+        global_bg = img_f[border_mask]
+    g_med = np.median(global_bg, axis=0) if global_bg.shape[0] >= 8 else np.array([128.0, 128.0, 128.0], dtype=np.float32)
+    g_mad = float(np.median(np.linalg.norm(global_bg - g_med, axis=1))) if global_bg.shape[0] >= 8 else 12.0
 
-    if bg_samples.shape[0] >= 16:
-        bg_med = np.median(bg_samples, axis=0)
-        bg_dist = np.linalg.norm(bg_samples - bg_med, axis=1)
-        bg_mad = float(np.median(bg_dist))
-        thresh = max(22.0, min(62.0, 2.6 * bg_mad + 18.0))
-        img_f = image_rgb.astype(np.float32)
-        dist_map = np.linalg.norm(img_f - bg_med[None, None, :], axis=2)
-        seg = (corridor & (dist_map >= thresh)) | core
-    else:
-        seg = core
+    for bi in range(n_bands):
+        r0, r1 = int(band_edges[bi]), int(band_edges[bi + 1])
+        if r1 <= r0:
+            continue
+        ls = left_strip[r0:r1][left_out[r0:r1]]
+        rs = right_strip[r0:r1][right_out[r0:r1]]
+        samples = np.concatenate([ls, rs], axis=0) if (ls.size and rs.size) else (ls if ls.size else rs)
+        if samples.shape[0] >= 20:
+            b_med = np.median(samples, axis=0)
+            b_mad = float(np.median(np.linalg.norm(samples - b_med, axis=1)))
+            bg_rows[r0:r1] = b_med
+            thresh_rows[r0:r1] = max(20.0, min(58.0, 2.5 * b_mad + 16.0))
+        else:
+            bg_rows[r0:r1] = g_med
+            thresh_rows[r0:r1] = max(20.0, min(58.0, 2.5 * g_mad + 16.0))
+
+    dist_map = np.linalg.norm(img_f - bg_rows[:, None, :], axis=2)
+    seg = (corridor & (dist_map >= thresh_rows[:, None])) | core
 
     mask_u8 = clean_silhouette_mask(seg.astype(np.uint8) * 255)
     cov = float(np.count_nonzero(mask_u8)) / float(max(h * w, 1))
@@ -693,11 +714,11 @@ def compute_dual_view_anthropometry(
         "side", side_bgr, side_landmarks, side_mask, height_cm
     )
     if front_mask_repaired:
-        q_front.warnings.append("Silhouette mask repaired via pose-guided segmentation fallback.")
-        q_front.quality_score = round(max(0.05, q_front.quality_score - 0.10), 3)
+        q_front.warnings.append("Silhouette extracted via pose-guided segmentation fallback.")
+        q_front.quality_score = round(max(0.05, q_front.quality_score - 0.04), 3)
     if side_mask_repaired:
-        q_side.warnings.append("Silhouette mask repaired via pose-guided segmentation fallback.")
-        q_side.quality_score = round(max(0.05, q_side.quality_score - 0.10), 3)
+        q_side.warnings.append("Silhouette extracted via pose-guided segmentation fallback.")
+        q_side.quality_score = round(max(0.05, q_side.quality_score - 0.04), 3)
 
     fh, fw = front_bgr.shape[:2]
     sh_h, sh_w = side_bgr.shape[:2]
