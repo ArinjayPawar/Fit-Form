@@ -1,3 +1,18 @@
+[project]
+name = "fit-form"
+version = "1.0.0"
+description = "FitForm: Integrated Dual-View Anthropometry and Fitness Assessment System"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.34",
+    "numpy>=2.0.0",
+    "pillow>=10.4.0",
+    "pydantic>=2.9.0",
+    "websockets>=13.0",
+]
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
